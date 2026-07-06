@@ -30,10 +30,14 @@ clicks Calculate once, and sees:
    specified T, with per-currency breakdown and covariance-adjusted total.
    Appears directly below its own Cash VaR Horizon dropdown, so the
    one input that affects this card sits right next to the card it affects.
+   Includes a loss-distribution bell curve (V3.9) visualising what the VaR
+   figure actually means — see the Loss Distribution Chart feature below.
 3. **Consolidated Portfolio VaR** — single portfolio number using the exact
    min(Ti,Tj) cross-horizon covariance formula across all positions, with
    its own independent Portfolio Scenario sliders for a live "what-if"
-   stressed figure on the same card.
+   stressed figure on the same card. Also includes its own loss-distribution
+   bell curve (V3.9), using the exact mean/std of the full portfolio's
+   combined P&L distribution across every settlement horizon.
 4. **Hedge Recommendations** — ranked forward-contract proposals that
    reduce Consolidated Portfolio VaR, triggered by a dedicated "Get Hedge
    Recommendations" button on the Consolidated VaR card. Separate from
@@ -63,8 +67,12 @@ click. Section 4 is triggered separately on demand via a dedicated button
    ── results appear below ──
 ③ Cash Spot Rate Sensitivity (simple % scenario table on cash, no covariance/VaR)
 ④ Cash Book Risk (standalone cash VaR at user-specified T)
+   └── Loss Distribution chart (V3.9): normal bell curve, shaded loss tail
+       beyond the VaR cutoff, "Expected: {value}" label at the curve's peak
 ⑤ Consolidated Portfolio VaR (full portfolio, exact individual-T covariance)
    └── Portfolio Scenario sliders (±10% spot, ±25% vol) → Stressed Portfolio VaR
+   └── Loss Distribution chart (V3.9) — same shared component as ④ above,
+       fed by this card's own mean/std across all mixed settlement horizons
    └── ⬡ Get Hedge Recommendations button (triggers ⑥ below via POST /recommend_hedges)
 ⑥ Hedge Recommendations (shown only after button click — separate from Calculate)
    ├── Summary strip: Baseline VaR → Optimal Hedged VaR · % reduction
@@ -170,6 +178,62 @@ click. Section 4 is triggered separately on demand via a dedicated button
   comparing the gross standalone sum against the diversified portfolio VaR
   on a shared scale — see "Cash Book Risk — Diversification Benefit Display"
   below for the full design rationale.
+
+- **Loss Distribution Chart (V3.9):** A normal-distribution bell curve on
+  both the Cash Book Risk and Consolidated Portfolio VaR cards, visualising
+  what the VaR figure actually means rather than leaving it as an abstract
+  number. Shows:
+  - The full P&L distribution — mean (portfolio drift) and standard
+    deviation (portfolio volatility) over the relevant horizon(s) — as a
+    normal curve, which is the exact distribution the parametric VaR
+    formula already assumes (not a new modelling choice layered on top).
+  - The loss tail beyond the VaR cutoff, shaded, with a dashed vertical
+    line and a "{100×(1−confidence)}% chance of exceeding this" label —
+    reads correctly as "10%"/"5%"/"1%" at 90%/95%/99% confidence, since
+    the label is always derived live from the Confidence dropdown, never
+    hardcoded to one level.
+  - An "Expected: {value}" label centred under the curve's own peak,
+    stating the portfolio's mean P&L explicitly. Added because the peak
+    sits at the portfolio's drift, not necessarily at the P&L = 0
+    breakeven line — real currency pairs rarely have an exactly-zero
+    historical daily mean return, so a portfolio with net long/short
+    exposure across them will usually show some non-zero expected P&L.
+    Without this label, a peak that isn't centred on 0 can look like a
+    rendering bug rather than the correct reflection of real historical
+    drift — this was confirmed by pixel-measuring two screenshots against
+    the underlying mean/std values during development, which showed the
+    peak rendering exactly at the mathematically correct position (dead
+    centre of the mean ± 4σ plotted range) in both cases.
+
+  **Architecture:** `var_engine.py`'s two covariance functions
+  (`calculate_portfolio_var_cov`, `calculate_portfolio_var_cov_mixed_t`)
+  now return a 4-tuple instead of 2 — `portfolio_vol_T`/`portfolio_drift_T`
+  were always computed internally on the way to the VaR figure, and are now
+  exposed rather than discarded, so no duplicate covariance computation is
+  needed anywhere else in the stack. `exposure_engine.py` threads these
+  through `_add_covariance_to_spot_risk()` (Cash Book Risk) and
+  `calculate_consolidated_portfolio_var()` (Consolidated Portfolio VaR).
+  `dashboard_engine.py` packages `{available, mean, std_dev, var,
+  confidence, horizon_days}` per card under a new `distribution` output
+  key — no VaR math added there, consistent with that module's existing
+  "pure transformation" charter. The curve itself (evaluating the standard
+  Gaussian PDF at a range of x-values) is drawn client-side in
+  `calculator.html`'s shared `renderVarDistributionChart()`, reused by both
+  cards — this is a generic display formula, not proprietary VaR logic, so
+  computing it in JS doesn't violate the "no VaR math in the frontend"
+  principle, the same way `vol_part`/`drift_part` composition already
+  happens in JS for the simulation sliders.
+
+  **Verified across all three confidence levels:** `mean`/`std_dev` are
+  confirmed identical regardless of the Confidence dropdown (they depend
+  only on volatility/drift/horizon, never on the Z-score), while `var`
+  scales monotonically as confidence increases — tested via a full
+  `calculate_fx_var` → `prepare_dashboard_data` → `recommend_hedges` run at
+  90%/95%/99%, plus a 7-scenario Node runtime test of the chart-rendering
+  function itself (positive/negative/zero mean, a floored-VaR edge case,
+  and a near-degenerate tiny-std case) confirming the curve peak always
+  lands exactly on `mean`, the VaR cutoff line is never clipped off-canvas,
+  and the percentage label always matches the selected confidence level.
 
 - **Bucketed Risk Detail:** Cash holdings routed into Bucket 1 as synthetic
   long positions, netting against same-currency near-term payables.
@@ -765,6 +829,7 @@ developer has to read carefully to tell apart.
 | No public holiday calendar — counts Mon–Fri only | ⚠️ Open | Market-specific calendar (SGX, NYSE, MAS) |
 | Spot slider is a smooth but imprecise approximation when the shifted currency correlates with others — even its own component is only first-order correct (~0.8% gap measured at a 5% shift), and other currencies are left frozen instead of reflecting the real cross-covariance effect | ⚠️ By design (PoC) | Add /simulate endpoint or pass correlation matrix to frontend |
 | Gross standalone uses bucket-midpoint T for forwards (slight overstatement) | ⚠️ Known, disclosed | Recompute at actual T for clean apples-to-apples |
+| Cash Book Risk's Low/Medium/Risk badge thresholds are fixed against VaR-as-%-of-exposure and don't account for which confidence level produced that VaR — the same portfolio can show "Medium Risk" at 90% confidence and "High Risk" at 99%, purely from the Confidence dropdown choice rather than a real change in underlying exposure | ⚠️ Open, noted during V3.9 confidence-level testing | Scale the badge thresholds by the same Z-score (`norm.ppf(confidence)`) the VaR formula itself uses, so the badge reflects genuine risk rather than the confidence level chosen |
 
 ---
 
@@ -811,6 +876,8 @@ question of where a new row goes.
 | Counterproductive hedge visual warning added — rows where `marginal_reduction_abs < 0` (hedge increases portfolio VaR due to changed covariance structure after prior hedges) are flagged in amber: row tint, ⚠ rank badge, amber "adds risk" label in the marginal column | After verifying hedge recommendation output on a real portfolio, rank 7 (AUD) produced a marginal reduction of −SGD 379 — the hedge increased VaR by 0.4%. This is a known property of the greedy sequential algorithm: the ranking uses baseline Component CFaR, which becomes stale as hedges are applied and the portfolio covariance structure changes. The summary strip now distinguishes "Optimal Hedged VaR (stop at rank N)" from "Fully Hedged VaR" when counterproductive rows exist, directing the treasurer to the actual minimum-risk stopping point. Frontend-only (`calculator.html`) — no engine changes. |
 | `getHedgeRecommendations()` DOM selector bug fixed — wrong class names (`.cash-row`, `.cash-ccy` etc.), wrong `toRawNumber()` usage (passed `.value` string instead of DOM element), wrong element IDs (`baseCurrency` → `baseCcy`, `period` → `lookback`) | Button was silently collecting zero positions due to non-existent class selectors, causing an early return before any network call fired. Root cause: function was written without reading the actual DOM structure — input rows are `<div class="grid-row">` inside `#cashBody`/`#expBody`, with inputs accessed via element ID (`cashCcy-N`, `cashBal-N` etc.), not via class selectors. Fixed to mirror `calculate()` exactly, with a detailed comment explaining the DOM pattern for future developers. |
 | `engine_runner.py` expanded from 3 sections to 8 — now covers every engine output at the terminal level | New sections: [S1b] Cash Sensitivity source data verification (applies the same scenario arithmetic in Python to confirm what the browser will show), [S3b] Gross Cash Attribution (confirms fixed T=10 independent of `cash_horizon`), [S4] Consolidated VaR (full position breakdown), [S5] Cumulative Period VaRs + Component CFaR (verifies Euler identity Σ component_var = period_var for every period, vol_part/drift_part decomposition, and the critical cross-check that 'all' period = consolidated_var), [S6] Hedge Recommendations (all mathematical invariants A–G including cross-check of baseline_var against consolidated_var). Each section returns a boolean; a final pass/fail summary table prints at the bottom. S1 sanity check A updated from absolute threshold (< 1 SGD) to 0.01% relative tolerance to handle cross-rate rounding (MYR/SGD via USD cross-multiplication leaves a ~2 SGD difference on 5mn MYR balance — not an engine error, just stored spot_rate precision). |
+| Loss Distribution Chart added to Cash Book Risk and Consolidated Portfolio VaR (V3.9) — normal-distribution bell curve with a shaded loss tail beyond the VaR cutoff and a dashed cutoff line, rendered by a new shared `renderVarDistributionChart()` in `calculator.html` | Mentor feedback: a raw VaR number doesn't convey what "95% confidence" actually means to a reader unfamiliar with the methodology — a visual showing the shaded "5% chance of a worse loss" region makes the concept immediately intuitive. Backend change: `var_engine.py`'s `calculate_portfolio_var_cov()` and `calculate_portfolio_var_cov_mixed_t()` now return a 4-tuple `(var_floored, var_raw, portfolio_vol_T, portfolio_drift_T)` instead of 2 — the two new values were always computed internally on the way to the VaR figure and are now exposed instead of discarded, so no covariance math is duplicated anywhere else in the stack. Every existing call site in `exposure_engine.py` was updated to match the new signature (two call sites needed the new values — `_add_covariance_to_spot_risk()` and `calculate_consolidated_portfolio_var()` — and two didn't, discarding them with `_`). `dashboard_engine.py` adds a new `distribution` output key packaging `{available, mean, std_dev, var, confidence, horizon_days}` per card — pure transformation, no new math, consistent with that module's existing charter. Scoped to these two cards only in this pass; Bucketed Risk Detail (per-bucket/currency) and an overlaid before/after hedge comparison were both considered and deliberately deferred as natural follow-ons once this pattern was proven. Verified with real functional tests at every layer (not just read-through): the covariance functions' mean/std exactly reproduce the VaR cutoff to floating-point precision; `_add_covariance_to_spot_risk`'s three branches (single position, missing-returns-data fallback, real covariance) are internally consistent; a full `calculate_fx_var` → `prepare_dashboard_data` run with a synthetic mixed cash+forward portfolio populates both distribution blocks correctly; and the extracted JS rendering function was run under Node with lightweight Chart.js/DOM stubs across 7 scenarios. Branch-worthy (`var_engine.py`, `exposure_engine.py`, `dashboard_engine.py`, `calculator.html` all touched) — `dashboard.js` untouched, since both cards' STATIC content (which now includes their loss-distribution chart) is owned by `calculator.html`, not the Risk Dashboard module. |
+| "Expected: {value}" label added to both Loss Distribution charts, centred under the curve's own peak; chart caption updated to restate the same figure in words | During review, the curve's peak not sitting under the P&L = 0 breakeven line was flagged as looking like a possible bug. Investigation (pixel-measuring two screenshots against the actual mean/std values behind them) confirmed the peak was rendering exactly at the mathematically correct position in both cases — dead centre of the `mean ± 4σ` plotted range — and the apparent "off-centre" look was simply the 0 gridline sitting away from centre, which is the expected result whenever a portfolio's historical currency drift isn't exactly zero (the normal case for real market data). Rather than leave this as something a reader has to ask about, the peak's value is now stated directly in-chart via a small "Expected: {value}" label positioned at a fixed 35%-of-height row (so it clears both the top VaR-cutoff label and the bottom axis ticks regardless of curve width/height), and restated in words in the caption sentence below the chart. Frontend-only (`calculator.html`) — no engine or Python changes, since `mean` was already being sent to the frontend as part of V3.9 above. Re-verified across the same 7 Node-runtime scenarios used for the base chart, confirming the label text and position are correct at every mean/std/confidence combination tested, including a `mean = 0` exact case and a floored-VaR edge case. |
 
 ---
 
