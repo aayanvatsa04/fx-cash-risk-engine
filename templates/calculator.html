@@ -2498,14 +2498,30 @@ let varDistChartCash          = null;   // Cash Book Risk card's Chart.js instan
 let varDistChartConsolidated  = null;   // Consolidated Portfolio VaR card's Chart.js instance
 
 /**
- * renderVarDistributionChart(canvasId, captionId, containerId, chartVarName, dist, opts)
+ * renderVarDistributionChart(canvasId, captionId, containerId, chartInstanceKey, dist, opts)
  *
  * Renders (or hides) one loss-distribution bell-curve chart.
+ *
+ * The chart draws three annotation lines/labels over the Gaussian curve
+ * (see referenceLinesPlugin inside this function for the full drawing
+ * logic), all computed live from `dist` and `confidence` — nothing here
+ * is hardcoded to one confidence level or one sign of drift:
+ *   1. A muted breakeven line at P&L = 0.
+ *   2. The VaR cutoff line, labelled "{100×(1−confidence)}% chance of
+ *      exceeding this" (reads "10%"/"5%"/"1%" at 90%/95%/99% confidence).
+ *   3. An "Expected: {value}" label under the curve's own peak, showing
+ *      the portfolio's mean P&L — added specifically because the peak
+ *      sits at the mean, not at 0, whenever a currency's historical daily
+ *      drift is non-zero (the normal case for real market data), and
+ *      this label makes that self-explanatory rather than looking like
+ *      an unexplained rendering quirk.
  *
  * Args:
  *   canvasId:      DOM id of the <canvas> element to draw into.
  *   captionId:      DOM id of the caption <div> above the canvas — filled
- *                   with a one-line plain-English summary of the chart.
+ *                   with a one-line plain-English summary of the chart,
+ *                   including the same expected-P&L figure as annotation
+ *                   #3 above, stated in words as a second explanatory channel.
  *   containerId:    DOM id of the outer .var-dist-container wrapper — shown
  *                   or hidden as a whole depending on data availability.
  *   chartInstanceKey: either 'cash' or 'consolidated' — selects which of the
@@ -2517,6 +2533,12 @@ let varDistChartConsolidated  = null;   // Consolidated Portfolio VaR card's Cha
  *                   either distribution.cash_book or
  *                   distribution.consolidated_portfolio. Expected shape:
  *                   { available, mean, std_dev, var, confidence, horizon_days }.
+ *                   mean/std_dev are IDENTICAL regardless of which
+ *                   confidence level the user picked (they depend only on
+ *                   volatility/drift/horizon, never on the Z-score) — only
+ *                   `var` and the cutoff-line position move when the
+ *                   Confidence dropdown changes. Verified across all three
+ *                   confidence options this app offers (90/95/99%).
  *   opts:          { baseCcy, horizonLabel } — horizonLabel is a short
  *                   human-readable phrase describing the horizon for the
  *                   caption (e.g. "10 trading days" or "each position's own
@@ -2606,7 +2628,7 @@ function renderVarDistributionChart(canvasId, captionId, containerId, chartInsta
     tailY.push(x <= cutoff ? y : 0);
   }
 
-  // --- CUTOFF / BREAKEVEN LINE PLUGIN ---
+  // --- CUTOFF / BREAKEVEN / MEAN LINE PLUGIN ---
   // Drawn as a Chart.js plugin (afterDraw hook) rather than a dataset, so
   // it's positioned in exact canvas pixel-space via the x-scale's own
   // getPixelForValue() — this stays correct regardless of how Chart.js
@@ -2614,6 +2636,21 @@ function renderVarDistributionChart(canvasId, captionId, containerId, chartInsta
   // series or an external annotation plugin (keeping the CDN dependency
   // list unchanged — only Chart.js itself, already loaded for
   // dashboard.js, is required).
+  //
+  // Draws three annotations, top to bottom in z-order (breakeven line,
+  // VaR cutoff line + label, then the "Expected" mean label):
+  //   1. A muted reference line at P&L = 0 (breakeven) for spatial context.
+  //   2. The VaR cutoff line + "X% chance of exceeding this" label — the
+  //      chart's main annotation, at a fixed height near the top.
+  //   3. An "Expected: {value}" label centred under the curve's own peak —
+  //      added so the peak's horizontal position (which sits at the
+  //      portfolio's mean/drift, NOT necessarily at the P&L = 0 breakeven
+  //      line above) is self-explanatory rather than looking like an
+  //      unexplained offset. Most real currency pairs have some non-zero
+  //      historical daily mean return, so the peak legitimately sits away
+  //      from 0 whenever the portfolio's net drift isn't exactly zero —
+  //      this label makes that visible instead of requiring a viewer to
+  //      infer it from context.
   const referenceLinesPlugin = {
     id: `varDistLines-${canvasId}`,
     afterDraw(chartInstance) {
@@ -2652,6 +2689,10 @@ function renderVarDistributionChart(canvasId, captionId, containerId, chartInsta
       // the text is never clipped off the visible area — deliberately
       // NOT just "left half vs right half" (a cutoff near dead-centre
       // could still clip a wide label at small canvas widths on mobile).
+      // The percentage here is ALWAYS derived live from `confidence`
+      // (never hardcoded to "5%"), so it correctly reads "10%" at 90%
+      // confidence and "1%" at 99% confidence — verified across all three
+      // confidence options this app offers.
       ctx.setLineDash([]);
       ctx.fillStyle = '#f87171';   // --danger
       ctx.font = '10px monospace';
@@ -2662,6 +2703,30 @@ function renderVarDistributionChart(canvasId, captionId, containerId, chartInsta
       const placeLeft  = spaceRight < (textWidth + margin * 2);
       const labelX     = placeLeft ? cutoffPx - margin - textWidth : cutoffPx + margin;
       ctx.fillText(labelText, labelX, chartArea.top + 12);
+
+      // "Expected" mean label — centred under the curve's peak, at a fixed
+      // 35%-of-height row so it always lands in the visually empty space
+      // under the apex regardless of how tall/narrow the curve is (a small
+      // std_dev produces a very tall, narrow peak; a large std_dev produces
+      // a short, wide one — anchoring to a FIXED chart-height fraction,
+      // rather than to the curve's own peak pixel height, keeps this label
+      // clear of both the top cutoff label and the bottom axis ticks in
+      // every case, without needing per-case height math).
+      // Horizontally centred on the mean and clamped to the chart's own
+      // left/right edges so it's never clipped for a mean sitting very
+      // close to either boundary of the plotted range.
+      const meanPx    = xScale.getPixelForValue(mean);
+      const meanLabel = `Expected: ${mean < 0 ? '−' : ''}${baseCcy} ${fmtC(Math.abs(mean))}`;
+      ctx.fillStyle = 'rgba(96, 165, 250, 0.9)';   // --info, matches the curve's own colour
+      ctx.font = '10px monospace';
+      const meanLabelWidth = ctx.measureText(meanLabel).width;
+      let meanLabelX = meanPx - meanLabelWidth / 2;
+      meanLabelX = Math.max(
+        chartArea.left + 2,
+        Math.min(meanLabelX, chartArea.right - meanLabelWidth - 2)
+      );
+      const meanLabelY = chartArea.top + (chartArea.bottom - chartArea.top) * 0.35;
+      ctx.fillText(meanLabel, meanLabelX, meanLabelY);
 
       ctx.restore();
     }
@@ -2738,13 +2803,21 @@ function renderVarDistributionChart(canvasId, captionId, containerId, chartInsta
 
   // Caption above the chart — plain-English restatement of what the chart
   // shows, so a reader who doesn't parse the visual still gets the point
-  // from the sentence alone.
+  // from the sentence alone. Explicitly states the expected (mean) P&L
+  // value — this is the same information the new "Expected: {value}"
+  // in-chart label shows, stated a second way in words, so a reader who
+  // notices the curve's peak isn't at 0 finds the explanation immediately
+  // in the sentence below the chart rather than having to ask why.
   if (captionEl) {
+    const meanSign  = mean < 0 ? '−' : '';
+    const meanText  = `${meanSign}${baseCcy} ${fmt(Math.abs(mean))}`;
     captionEl.innerHTML =
       `Illustrative P&amp;L distribution assuming normally-distributed returns ` +
-      `(the same assumption the VaR figure above already uses). The shaded region ` +
-      `is the <strong>${Math.round((1 - confidence) * 100)}%</strong> of outcomes worse than the VaR cutoff ` +
-      `— over ${opts.horizonLabel}.`;
+      `(the same assumption the VaR figure above already uses). The curve peaks at the ` +
+      `portfolio's <strong>expected</strong> P&amp;L of <strong>${meanText}</strong> — reflecting ` +
+      `each currency's historical drift, which is rarely exactly zero — rather than at the ` +
+      `breakeven line at 0. The shaded region is the <strong>${Math.round((1 - confidence) * 100)}%</strong> ` +
+      `of outcomes worse than the VaR cutoff — over ${opts.horizonLabel}.`;
   }
 }
 
