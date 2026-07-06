@@ -722,6 +722,29 @@
     line-height: 1.6;
   }
 
+  /* ── LOSS DISTRIBUTION CHART (V3.9) ──
+     Shared container styling for the two bell-curve charts — Cash Book
+     Risk and Consolidated Portfolio VaR — rendered by the shared
+     renderVarDistributionChart() JS function (see that function's
+     docstring in the script block below for the full rendering approach).
+
+     Kept visually quiet (thin top border separating it from the number
+     above, muted caption text) so it reads as a supporting visual for the
+     headline VaR figure rather than competing with it — the number is
+     still the primary fact, the chart is there to make it intuitive. */
+  .var-dist-container {
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+  }
+  .var-dist-caption {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 8px;
+    line-height: 1.5;
+  }
+  .var-dist-caption strong { color: var(--text); }
+
   /* ── NET CURRENCY SUMMARY ── */
   .net-summary-table {
     width: 100%;
@@ -1356,6 +1379,31 @@
            introducing a new visual style for "explanatory note". -->
       <div class="no-total-notice" id="rSpotExplainer" style="margin-top:12px"></div>
 
+      <!-- ── LOSS DISTRIBUTION CHART (V3.9) ──────────────────────────────
+           Visualises the Cash Book Risk VaR figure above as a normal-
+           distribution bell curve, with the loss tail beyond the VaR
+           cutoff shaded. Purpose: the raw VaR NUMBER alone doesn't convey
+           what a "95% confidence" threshold actually MEANS — this chart
+           makes the "X% chance of a bigger loss" idea visually intuitive
+           rather than requiring the reader to parse a probability
+           statement in prose alone.
+
+           Rendered by renderVarDistributionChart(), a shared function also
+           used by the Consolidated Portfolio VaR card further down this
+           page — see that function's docstring (bottom of the script
+           block) for the full rendering approach. Fed by
+           data.dashboard.distribution.cash_book (mean / std_dev / var /
+           confidence — see dashboard_engine.py's "Loss-distribution chart
+           parameters (V3.9)" docstring section for where these numbers
+           originate). Hidden automatically by renderVarDistributionChart's
+           own guard when there's no meaningful cash book to chart. -->
+      <div class="var-dist-container" id="spotDistContainer" style="display:none">
+        <div class="var-dist-caption" id="spotDistCaption"></div>
+        <div style="height:150px;position:relative">
+          <canvas id="spotDistChart"></canvas>
+        </div>
+      </div>
+
       <div class="risk-badge" id="rBadge">
         <div class="risk-dot"></div>
         <span id="rBadgeText"></span>
@@ -1398,6 +1446,27 @@
         <span id="rConsolidatedVaR"></span>
       </div>
       <p class="var-subtext" id="rConsolidatedInterp"></p>
+
+      <!-- ── LOSS DISTRIBUTION CHART (V3.9) ──────────────────────────────
+           Same shared chart as the Cash Book Risk card above (see that
+           card's HTML comment, and renderVarDistributionChart()'s
+           docstring in the script block, for the full explanation). Fed
+           by data.dashboard.distribution.consolidated_portfolio — the
+           mean/std of the FULL portfolio's P&L distribution across every
+           cash + forward position, computed by the exact min(Tᵢ,Tⱼ)
+           cross-horizon covariance formula. There is no single "horizon"
+           label for this card (each position keeps its own actual
+           settlement T inside the covariance matrix), so the caption
+           below the chart describes the horizon differently from the
+           Cash Book Risk card's single-T caption — see
+           renderVarDistributionChart()'s 'opts.horizonLabel' parameter. -->
+      <div class="var-dist-container" id="consolidatedDistContainer" style="display:none">
+        <div class="var-dist-caption" id="consolidatedDistCaption"></div>
+        <div style="height:150px;position:relative">
+          <canvas id="consolidatedDistChart"></canvas>
+        </div>
+      </div>
+
       <div id="rConsolidatedBreakdown" style="margin-top:12px"></div>
     </div>
 
@@ -2377,6 +2446,309 @@ function renderSensitivity(data) {
 }
 
 // =============================================================================
+// LOSS DISTRIBUTION CHART (V3.9)
+// =============================================================================
+//
+// renderVarDistributionChart() draws a normal-distribution "bell curve" for
+// a portfolio's P&L, with the loss tail beyond the VaR cutoff shaded, and a
+// dashed vertical line marking that cutoff. It is a SHARED, generic function
+// — it takes only {mean, std_dev, var, confidence} plus a couple of display
+// options, and knows nothing about cash books, forwards, buckets, or any
+// other domain concept. This is what makes it reusable across both the
+// Cash Book Risk card (data.dashboard.distribution.cash_book) and the
+// Consolidated Portfolio VaR card (data.dashboard.distribution.
+// consolidated_portfolio) with zero duplicated code — see both cards'
+// call sites inside renderResults() below.
+//
+// === WHY A NORMAL DISTRIBUTION, AND WHY THIS IS NOT "NEW MATH IN JS" ===
+//
+// The engine's parametric (delta-normal) VaR method ALREADY assumes the
+// portfolio's P&L is normally distributed — that assumption is what makes
+// the whole Z × σ_T − μ_T formula work in the first place. This chart draws
+// the EXACT distribution the engine already assumes, using the mean/std
+// dashboard_engine.py exposes (which themselves came straight out of
+// var_engine.py's covariance functions — see that file's V3.9 docstring
+// section). Evaluating a standard Gaussian PDF at a set of x-values is a
+// generic, well-known statistical formula (not proprietary VaR logic), so
+// computing it here does not violate the project's "no VaR math in the
+// frontend" principle — the same way vol_term/mu_term composition already
+// lives in JS for the simulation sliders elsewhere on this page.
+//
+// === WHAT GETS PLOTTED ===
+//
+// X-axis: portfolio P&L in base currency (NOT % return) — more intuitive
+//         for a treasurer than a percentage, and directly comparable to
+//         the SGD-denominated VaR figure printed on the card above.
+// Y-axis: probability density (unlabelled — the shape matters, not the
+//         raw density units, which aren't meaningful to a general reader).
+// Shaded region: the loss tail, i.e. every x ≤ cutoff, where
+//         cutoff = −var (the EXACT VaR figure already displayed on the
+//         card, not a re-derived value) — see the "CUTOFF CONVENTION"
+//         comment inside the function for why this specific choice matters.
+//
+// === LIFECYCLE ===
+//
+// Two independent Chart.js instances are tracked (one per card) so that
+// re-running Calculate destroys and recreates each chart rather than
+// leaking old instances or throwing on re-render — the exact same
+// destroy-before-recreate pattern dashboard.js already uses for its own
+// chart (see dashboard.js's module-level `chart` variable).
+
+let varDistChartCash          = null;   // Cash Book Risk card's Chart.js instance
+let varDistChartConsolidated  = null;   // Consolidated Portfolio VaR card's Chart.js instance
+
+/**
+ * renderVarDistributionChart(canvasId, captionId, containerId, chartVarName, dist, opts)
+ *
+ * Renders (or hides) one loss-distribution bell-curve chart.
+ *
+ * Args:
+ *   canvasId:      DOM id of the <canvas> element to draw into.
+ *   captionId:      DOM id of the caption <div> above the canvas — filled
+ *                   with a one-line plain-English summary of the chart.
+ *   containerId:    DOM id of the outer .var-dist-container wrapper — shown
+ *                   or hidden as a whole depending on data availability.
+ *   chartInstanceKey: either 'cash' or 'consolidated' — selects which of the
+ *                   two module-level Chart.js instance variables
+ *                   (varDistChartCash / varDistChartConsolidated) this call
+ *                   owns, so each card's chart can be destroyed and
+ *                   recreated independently without affecting the other.
+ *   dist:          One sub-object from data.dashboard.distribution — i.e.
+ *                   either distribution.cash_book or
+ *                   distribution.consolidated_portfolio. Expected shape:
+ *                   { available, mean, std_dev, var, confidence, horizon_days }.
+ *   opts:          { baseCcy, horizonLabel } — horizonLabel is a short
+ *                   human-readable phrase describing the horizon for the
+ *                   caption (e.g. "10 trading days" or "each position's own
+ *                   settlement date"), since the two cards describe their
+ *                   horizon differently (see the Consolidated Portfolio VaR
+ *                   card's HTML comment for why).
+ *
+ * Returns: nothing. Mutates the DOM (canvas + caption + container visibility)
+ * and the relevant module-level Chart.js instance variable directly.
+ */
+function renderVarDistributionChart(canvasId, captionId, containerId, chartInstanceKey, dist, opts) {
+  const container = document.getElementById(containerId);
+  const canvas     = document.getElementById(canvasId);
+  const captionEl  = document.getElementById(captionId);
+
+  // Destroy any previous Chart.js instance bound to this canvas before
+  // either re-rendering or hiding — Chart.js keeps a registry keyed by
+  // canvas element, and calling `new Chart()` again on a canvas that
+  // already has a live instance throws. This mirrors dashboard.js's own
+  // `if (chart) { chart.destroy(); chart = null; }` pattern exactly.
+  const existing = chartInstanceKey === 'cash' ? varDistChartCash : varDistChartConsolidated;
+  if (existing) {
+    existing.destroy();
+    if (chartInstanceKey === 'cash') varDistChartCash = null;
+    else                             varDistChartConsolidated = null;
+  }
+
+  // Guard: hide the whole chart section when there's nothing meaningful to
+  // show — no positions at all (dist.available === false), or a degenerate
+  // zero-volatility distribution (std_dev === 0, which would draw an
+  // infinitely-thin spike rather than a bell curve; std_dev is 0 only in
+  // edge cases like a single position with historical vol fetched as
+  // exactly 0, which practically never happens with real market data but
+  // is guarded against here for robustness).
+  if (!dist || !dist.available || !(dist.std_dev > 0)) {
+    if (container) container.style.display = 'none';
+    return;
+  }
+  if (container) container.style.display = 'block';
+
+  const mean       = dist.mean;
+  const std        = dist.std_dev;
+  const varAmount  = dist.var;
+  const confidence = dist.confidence;
+  const baseCcy    = opts.baseCcy;
+
+  // --- CUTOFF CONVENTION ---
+  // The shaded tail begins at cutoff = −varAmount, using the EXACT VaR
+  // figure already printed on the card — not a value re-derived from
+  // mean/std here. These are mathematically identical in the normal case
+  // (cutoff = mean − z×std = −raw_var), but they can diverge slightly when
+  // the raw VaR was negative and floored to 0 for display (strong
+  // favourable drift dominating volatility) — in that case using −varAmount
+  // keeps the chart's dashed line exactly where the number above it says
+  // it is, which is the more honest and less confusing choice for a reader
+  // comparing the two.
+  const cutoff = -varAmount;
+
+  // --- X-AXIS RANGE ---
+  // mean ± 4 standard deviations comfortably covers every confidence level
+  // this app offers (90/95/99% → Z ≈ 1.28 / 1.645 / 2.33, all well inside
+  // 4σ). Extended further left if a strong negative drift pushes the
+  // cutoff itself beyond that range, so the VaR line is never clipped
+  // off-canvas for a heavily trending currency pair.
+  const spread = 4 * std;
+  const xMin   = Math.min(mean - spread, cutoff - std * 0.5);
+  const xMax   = Math.max(mean + spread, mean + std * 0.5);
+
+  // --- BUILD THE CURVE ---
+  // Standard Gaussian PDF: f(x) = 1/(σ√(2π)) × exp(−0.5 × ((x−mean)/σ)²)
+  // Sampled at N evenly-spaced points across [xMin, xMax]. The 'tail'
+  // dataset holds the SAME curve values for x ≤ cutoff and 0 elsewhere —
+  // filled to the x-axis (fill:'origin'), this produces a shaded region
+  // that exactly traces the curve's own shape within the loss zone and
+  // is flat (invisible) everywhere else, without any special-casing in
+  // Chart.js's fill algorithm.
+  const N = 121;
+  const xs = [];
+  const curveY = [];
+  const tailY  = [];
+  const coeff = 1 / (std * Math.sqrt(2 * Math.PI));
+  for (let i = 0; i < N; i++) {
+    const x = xMin + (xMax - xMin) * i / (N - 1);
+    const y = coeff * Math.exp(-0.5 * Math.pow((x - mean) / std, 2));
+    xs.push(x);
+    curveY.push(y);
+    tailY.push(x <= cutoff ? y : 0);
+  }
+
+  // --- CUTOFF / BREAKEVEN LINE PLUGIN ---
+  // Drawn as a Chart.js plugin (afterDraw hook) rather than a dataset, so
+  // it's positioned in exact canvas pixel-space via the x-scale's own
+  // getPixelForValue() — this stays correct regardless of how Chart.js
+  // internally lays out the linear x-axis, without needing a second data
+  // series or an external annotation plugin (keeping the CDN dependency
+  // list unchanged — only Chart.js itself, already loaded for
+  // dashboard.js, is required).
+  const referenceLinesPlugin = {
+    id: `varDistLines-${canvasId}`,
+    afterDraw(chartInstance) {
+      const { ctx, chartArea, scales } = chartInstance;
+      const xScale = scales.x;
+      if (!chartArea || !xScale) return;
+
+      ctx.save();
+
+      // Breakeven (P&L = 0) reference line — thin, muted, undashed-looking
+      // (short dashes) — gives the reader a spatial "gain vs loss" anchor.
+      // Only drawn if 0 actually falls inside the visible range.
+      if (xMin < 0 && xMax > 0) {
+        const zeroPx = xScale.getPixelForValue(0);
+        ctx.strokeStyle = 'rgba(107, 114, 128, 0.6)';   // --muted
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(zeroPx, chartArea.top);
+        ctx.lineTo(zeroPx, chartArea.bottom);
+        ctx.stroke();
+      }
+
+      // VaR cutoff line — the chart's main annotation.
+      const cutoffPx = xScale.getPixelForValue(cutoff);
+      ctx.strokeStyle = '#f87171';   // --danger
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(cutoffPx, chartArea.top);
+      ctx.lineTo(cutoffPx, chartArea.bottom);
+      ctx.stroke();
+
+      // Label above the cutoff line. Flips to the opposite side of the
+      // line when it's within a fixed margin of either canvas edge, so
+      // the text is never clipped off the visible area — deliberately
+      // NOT just "left half vs right half" (a cutoff near dead-centre
+      // could still clip a wide label at small canvas widths on mobile).
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#f87171';   // --danger
+      ctx.font = '10px monospace';
+      const labelText  = `${Math.round((1 - confidence) * 100)}% chance of exceeding this`;
+      const textWidth  = ctx.measureText(labelText).width;
+      const margin     = 6;
+      const spaceRight = chartArea.right - cutoffPx;
+      const placeLeft  = spaceRight < (textWidth + margin * 2);
+      const labelX     = placeLeft ? cutoffPx - margin - textWidth : cutoffPx + margin;
+      ctx.fillText(labelText, labelX, chartArea.top + 12);
+
+      ctx.restore();
+    }
+  };
+
+  const newChart = new Chart(canvas, {
+    type: 'line',
+    data: {
+      labels: xs,
+      datasets: [
+        {
+          // Shaded loss tail — drawn FIRST (order: 2, higher number = drawn
+          // earlier/behind) so the curve outline renders cleanly on top of it.
+          label: 'Loss tail',
+          data: tailY,
+          borderWidth: 0,
+          pointRadius: 0,
+          fill: 'origin',
+          backgroundColor: 'rgba(248, 113, 113, 0.28)',   // --danger, low opacity
+          tension: 0,
+          order: 2,
+        },
+        {
+          // The bell curve itself.
+          label: 'P&L distribution',
+          data: curveY,
+          borderColor: 'rgba(96, 165, 250, 0.9)',   // --info
+          borderWidth: 2,
+          pointRadius: 0,
+          fill: false,
+          tension: 0.15,
+          order: 1,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: { duration: 300 },
+      // This canvas is a static illustrative chart, not an interactive
+      // data-explorer — legend, tooltip, and the globally-registered
+      // datalabels plugin (registered by dashboard.js for its own bar
+      // chart) are all explicitly disabled here so they don't clutter or
+      // mis-render on a chart they were never designed for.
+      plugins: {
+        legend:    { display: false },
+        tooltip:   { enabled: false },
+        datalabels:{ display: false },
+      },
+      scales: {
+        x: {
+          type: 'linear',
+          min: xMin,
+          max: xMax,
+          grid:  { color: 'rgba(255,255,255,0.04)' },
+          ticks: {
+            color: '#6b7280',
+            font: { size: 9 },
+            maxTicksLimit: 6,
+            callback: (val) => `${val < 0 ? '−' : ''}${fmtC(Math.abs(val))}`,
+          },
+        },
+        y: {
+          display: false,   // probability density values aren't meaningful to a general reader
+          beginAtZero: true,
+        },
+      },
+    },
+    plugins: [referenceLinesPlugin],
+  });
+
+  if (chartInstanceKey === 'cash') varDistChartCash = newChart;
+  else                             varDistChartConsolidated = newChart;
+
+  // Caption above the chart — plain-English restatement of what the chart
+  // shows, so a reader who doesn't parse the visual still gets the point
+  // from the sentence alone.
+  if (captionEl) {
+    captionEl.innerHTML =
+      `Illustrative P&amp;L distribution assuming normally-distributed returns ` +
+      `(the same assumption the VaR figure above already uses). The shaded region ` +
+      `is the <strong>${Math.round((1 - confidence) * 100)}%</strong> of outcomes worse than the VaR cutoff ` +
+      `— over ${opts.horizonLabel}.`;
+  }
+}
+
+// =============================================================================
 // HEDGE RECOMMENDATIONS (V3.8)
 // =============================================================================
 //
@@ -2389,6 +2761,7 @@ function renderSensitivity(data) {
 //
 // No shared state with renderResults() or dashboard.js. These two functions
 // are completely self-contained — they read from the DOM only to find their
+
 // own #results-hedge and #hedgeRecsCard elements, and write to nothing outside
 // those elements.
 //
@@ -2823,7 +3196,7 @@ function renderHedgeRecommendations(data) {
 // RENDER RESULTS
 // =============================================================================
 function renderResults(data) {
-  const { base_ccy, confidence, cash_horizon,
+  const { base_ccy, confidence, cash_horizon, dashboard,
           spot_risk, unified_buckets, gross_attribution } = data;
 
   // Collect all errors
@@ -2994,6 +3367,17 @@ function renderResults(data) {
       grid.appendChild(row);
     }
   }
+
+  // ── Loss Distribution Chart (V3.9) — Cash Book Risk ─────────────────────
+  // Called unconditionally (not nested inside `if (hasSpot)`) so that when
+  // there is no cash book at all, the chart's own availability guard (see
+  // renderVarDistributionChart's docstring) correctly hides the container
+  // rather than leaving a stale chart from a previous Calculate click.
+  renderVarDistributionChart(
+    'spotDistChart', 'spotDistCaption', 'spotDistContainer', 'cash',
+    dashboard?.distribution?.cash_book,
+    { baseCcy: base_ccy, horizonLabel: `${cash_horizon} trading day${cash_horizon === 1 ? '' : 's'}` }
+  );
 
   // ── Section 2: Unified Bucketed Risk ────────────────────────────────────
   const container = document.getElementById('bucketContainer');
@@ -3174,8 +3558,24 @@ function renderResults(data) {
         </div>
         ${rows}`;
     }
+
+    // ── Loss Distribution Chart (V3.9) — Consolidated Portfolio VaR ──────
+    // horizonLabel differs from the Cash Book Risk card's single-T phrasing
+    // because this portfolio mixes positions at many different actual
+    // settlement horizons inside the same covariance matrix — there is no
+    // one T to name (see this card's HTML comment for the full rationale).
+    renderVarDistributionChart(
+      'consolidatedDistChart', 'consolidatedDistCaption', 'consolidatedDistContainer', 'consolidated',
+      dashboard?.distribution?.consolidated_portfolio,
+      { baseCcy: base_ccy, horizonLabel: `each position's own actual settlement horizon` }
+    );
   } else {
     document.getElementById('results-consolidated').style.display = 'none';
+    // Explicitly hide (rather than relying on the chart's own availability
+    // guard) so a chart never remains visible under a card the line above
+    // just hid — e.g. the edge case where n_positions > 0 but total_var
+    // rounds to 0 (a perfectly net-zero portfolio).
+    document.getElementById('consolidatedDistContainer').style.display = 'none';
   }
 
   renderSensitivity(data);   // Cash Spot Rate Sensitivity card (V3.8)
