@@ -34,6 +34,22 @@ V2.4 additions:
   days survive when expanding Cov(rᵢ_Ti, rⱼ_Tj). Called by
   exposure_engine.calculate_consolidated_portfolio_var with one entry per
   individual exposure (not pre-netted), each at its actual settlement T.
+
+V3.9 change:
+  calculate_portfolio_var_cov() and calculate_portfolio_var_cov_mixed_t() now
+  return a 4-tuple instead of a 2-tuple: (var_floored, var_raw,
+  portfolio_vol_T, portfolio_drift_T). The two new values are the standard
+  deviation and mean of the portfolio's P&L distribution over the relevant
+  horizon(s) — quantities BOTH functions always computed internally on the
+  way to var_raw, but previously discarded once the final VaR number was
+  produced. They are now returned so exposure_engine.py can expose the exact
+  mean/std of the underlying normal distribution to the frontend, powering a
+  "loss distribution" bell-curve chart on the Cash Book Risk and Consolidated
+  Portfolio VaR cards (see dashboard_engine.py's 'distribution' output key).
+  This is a pure exposure of already-computed values — no new mathematics —
+  and every existing caller in exposure_engine.py was updated to unpack the
+  new 4-tuple (most simply discard the two new values with '_' where they
+  aren't yet used, e.g. the per-bucket and per-cumulative-period callers).
 """
 
 import numpy as np
@@ -595,7 +611,7 @@ def calculate_portfolio_var_cov(
     correlation_matrix:    np.ndarray,
     confidence_level:      float,
     days:                  int,
-) -> tuple[float, float]:
+) -> tuple[float, float, float, float]:
     """
     Computes portfolio VaR using the delta-normal covariance method.
 
@@ -637,12 +653,41 @@ def calculate_portfolio_var_cov(
         days:                  Time horizon in trading days.
 
     Returns:
-        (var_floored, var_raw) — same convention as calculate_parametric_var.
-        var_floored is clamped at 0; var_raw can be negative if drift dominates.
+        (var_floored, var_raw, portfolio_vol_T, portfolio_drift_T):
+            var_floored:        VaR clamped at 0 — same convention as
+                                 calculate_parametric_var.
+            var_raw:            VaR before flooring; can be negative if
+                                 drift dominates.
+            portfolio_vol_T:    √(sᵀ Σ_T s) — the standard deviation, in
+                                 base-currency units, of the portfolio's
+                                 combined P&L distribution over the horizon T.
+                                 This is exactly the "width" of the bell curve
+                                 that underlies the VaR figure: the portfolio
+                                 P&L is normally distributed (a weighted sum of
+                                 correlated normals is itself normal) with this
+                                 standard deviation.
+            portfolio_drift_T:  sᵀ μ_T — the mean, in base-currency units, of
+                                 that same P&L distribution over the horizon T.
+                                 Together with portfolio_vol_T this fully
+                                 characterises P&L ~ N(portfolio_drift_T,
+                                 portfolio_vol_T²), and the VaR cutoff itself
+                                 sits at exactly (portfolio_drift_T −
+                                 z_score × portfolio_vol_T) = −var_raw.
+
+            portfolio_vol_T/portfolio_drift_T were ALWAYS computed internally
+            by this function (as intermediate steps toward var_raw) but were
+            discarded before this change. They are now returned so that
+            calling code (see exposure_engine.py's _add_covariance_to_spot_risk)
+            can draw an exact loss-distribution chart for the user — a bell
+            curve with a shaded tail beyond the VaR cutoff — WITHOUT
+            recomputing the covariance matrix a second time. This keeps a
+            single source of truth for the mean/variance of the portfolio:
+            var_engine.py computes it once, and every consumer (the VaR
+            number itself, and now the chart) reads the same numbers.
     """
     n = len(signed_exposures_base)
     if n == 0:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0, 0.0
 
     z = norm.ppf(confidence_level)
     s = np.array(signed_exposures_base, dtype=float)
@@ -667,7 +712,11 @@ def calculate_portfolio_var_cov(
     # Portfolio VaR
     raw_var = z * portfolio_vol_T - portfolio_drift_T
 
-    return max(raw_var, 0.0), raw_var
+    # Return the intermediate mean/std alongside the final VaR figures — see
+    # this function's docstring ("Returns") for why these are exposed rather
+    # than discarded: they let callers draw an exact P&L distribution chart
+    # without re-deriving the covariance matrix.
+    return max(raw_var, 0.0), raw_var, float(portfolio_vol_T), float(portfolio_drift_T)
 
 
 # =============================================================================
@@ -681,7 +730,7 @@ def calculate_portfolio_var_cov_mixed_t(
     t_values:              list[int],
     correlation_matrix:    np.ndarray,
     confidence_level:      float,
-) -> tuple[float, float]:
+) -> tuple[float, float, float, float]:
     """
     Computes portfolio VaR across positions that may have DIFFERENT time horizons,
     using the exact delta-normal covariance formula with per-position T values.
@@ -785,12 +834,36 @@ def calculate_portfolio_var_cov_mixed_t(
         confidence_level:      VaR confidence level (e.g. 0.95).
 
     Returns:
-        (var_floored, var_raw) — same convention as calculate_parametric_var.
-        var_floored is clamped at 0; var_raw can be negative if drift dominates.
+        (var_floored, var_raw, portfolio_vol_T, portfolio_drift_T):
+            var_floored:        VaR clamped at 0 — same convention as
+                                 calculate_parametric_var.
+            var_raw:            VaR before flooring; can be negative if
+                                 drift dominates.
+            portfolio_vol_T:    √(sᵀ Σ s) — the standard deviation, in
+                                 base-currency units, of the portfolio's
+                                 combined P&L distribution across ALL
+                                 positions at their own actual settlement
+                                 horizons. Because a weighted sum of
+                                 correlated normals is itself normal, the
+                                 portfolio's total P&L is exactly
+                                 N(portfolio_drift_T, portfolio_vol_T²) —
+                                 this value is the bell curve's width.
+            portfolio_drift_T:  sᵀ μ_T — the mean, in base-currency units, of
+                                 that same combined P&L distribution. The VaR
+                                 cutoff sits at exactly (portfolio_drift_T −
+                                 z_score × portfolio_vol_T) = −var_raw.
+
+            Same rationale as calculate_portfolio_var_cov above: these two
+            values were always computed internally on the way to var_raw, and
+            are now returned (rather than discarded) so that
+            exposure_engine.calculate_consolidated_portfolio_var can expose
+            them to the frontend for an exact Consolidated Portfolio VaR
+            loss-distribution chart, without any duplicate covariance
+            computation outside this function.
     """
     n = len(signed_exposures_base)
     if n == 0:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0, 0.0
 
     z = norm.ppf(confidence_level)
     s = np.array(signed_exposures_base, dtype=float)
@@ -830,4 +903,8 @@ def calculate_portfolio_var_cov_mixed_t(
     # = negative of the 5th percentile of the combined normal P&L distribution
     raw_var = z * portfolio_vol_T - portfolio_drift_T
 
-    return max(raw_var, 0.0), raw_var
+    # Return the intermediate mean/std alongside the final VaR figures — see
+    # this function's docstring ("Returns") for why these are exposed rather
+    # than discarded: they let callers draw an exact P&L distribution chart
+    # without re-deriving the covariance matrix.
+    return max(raw_var, 0.0), raw_var, float(portfolio_vol_T), float(portfolio_drift_T)

@@ -81,6 +81,21 @@ Cash as synthetic Bucket 1 receivables (V2.3):
   'source': 'cash' tag in attribution output so it is clearly labelled.
   Its VaR in Section 2 uses the Bucket 1 midpoint T=10, not the user-specified
   cash_horizon — use Section 1 for the standalone T=cash_horizon cash VaR.
+
+Loss-distribution chart parameters (V3.9):
+  Two portfolio-level cards — Cash Book Risk (Section 1) and Consolidated
+  Portfolio VaR — now expose the mean and standard deviation of their
+  underlying P&L normal distribution, alongside the VaR figure itself:
+    _add_covariance_to_spot_risk()          adds 'total_vol_T'/'total_drift_T'
+                                             to spot_risk (Section 1).
+    calculate_consolidated_portfolio_var()  adds 'portfolio_vol_T'/
+                                             'portfolio_drift_T' to its output.
+  Both pairs describe P&L ~ N(drift_T, vol_T²) exactly — the VaR cutoff is
+  always (drift_T − z_score × vol_T). These values were always computed
+  internally by var_engine.py's covariance functions on the way to the VaR
+  number; V3.9 simply stops discarding them, so the frontend (via
+  dashboard_engine.py's 'distribution' output key) can render an exact bell
+  curve with a shaded loss tail — no duplicate math anywhere in the stack.
 """
 
 import numpy as np
@@ -687,7 +702,15 @@ def calculate_bucketed_forward_var(
                 vols  = [per_ccy[c]['md']['ann_vol']             for c in corr_ccys]
                 means = [per_ccy[c]['md']['daily_mean']          for c in corr_ccys]
 
-                cov_var, _ = calculate_portfolio_var_cov(
+                # V3.9: calculate_portfolio_var_cov now returns a 4-tuple
+                # (var_floored, var_raw, portfolio_vol_T, portfolio_drift_T).
+                # The two new values (mean/std of this bucket's P&L
+                # distribution) aren't needed here — Bucketed Risk Detail
+                # doesn't currently render a distribution chart per bucket —
+                # so they're discarded with '_'. See var_engine.py's
+                # docstring for what they represent if a per-bucket chart
+                # is ever added later.
+                cov_var, _, _, _ = calculate_portfolio_var_cov(
                     sig, vols, means, corr_matrix, confidence, T
                 )
 
@@ -850,20 +873,82 @@ def _add_covariance_to_spot_risk(
     If fewer than 2 positions exist, or insufficient aligned data, falls back
     to simple sum (total_var_cov = total_var, benefit = 0).
 
+    === V3.9 ADDITION: total_vol_T / total_drift_T FOR THE LOSS-DISTRIBUTION CHART ===
+
+    Two further keys are now added:
+
+        'total_vol_T':   standard deviation, in base-currency units, of the
+                         cash book's total P&L distribution over horizon T
+                         (T = cash_horizon, spot_risk['days']).
+        'total_drift_T': mean, in base-currency units, of that same
+                         distribution.
+
+    Together, P&L ~ N(total_drift_T, total_vol_T²) is the EXACT normal
+    distribution underlying the headline VaR number above, and the frontend
+    uses these two values (via dashboard_engine.py's 'distribution' output
+    key) to draw a bell-curve chart with a shaded loss tail beyond the VaR
+    cutoff. No new mathematics is introduced here — these two values are
+    assembled from numbers this function (or calculate_portfolio_var_cov)
+    already produces, using the same branch structure as total_var_cov itself
+    so the chart is always consistent with the headline number next to it:
+
+      - Drift is always the exact, unconditional sum of each position's own
+        drift contribution (exposure_base × daily_mean × T). This holds
+        regardless of correlation, because the mean of a sum of random
+        variables is always the sum of their means (linearity of
+        expectation) — there is no "simple sum vs. covariance" distinction
+        for drift the way there is for volatility.
+      - Volatility, by contrast, only adds linearly across positions under
+        the perfect-correlation (ρ=1) assumption — the same assumption
+        calculate_portfolio_var itself makes for the plain 'total_var'
+        figure. So in every branch where this function falls back to
+        'total_var_cov = total_var' (fewer than 2 positions, insufficient
+        aligned return data), 'total_vol_T' is likewise the simple sum of
+        each position's own σ_T contribution — consistent with how
+        'total_var' was computed for that same case. Only when the real
+        covariance path below executes (2+ positions with usable return
+        series) does 'total_vol_T' come from the exact covariance-adjusted
+        portfolio_vol_T returned by calculate_portfolio_var_cov, with any
+        remaining "missing data" currencies' own σ_T added on top in the
+        same simple-sum fashion as 'missing_var' already is for total_var_cov.
+
     Args:
         spot_risk:   The dict returned by calculate_portfolio_var. Modified in place.
         market_data: Cache from fetch_market_data_batch, which now includes 'returns'.
         confidence:  VaR confidence level (needed to re-run portfolio VaR formula).
 
     Returns:
-        The same spot_risk dict with two new keys added.
+        The same spot_risk dict with four new keys added: 'total_var_cov',
+        'diversification_benefit', 'total_vol_T', 'total_drift_T'.
     """
     positions = spot_risk.get('positions', [])
     T         = spot_risk['days']
 
+    # -------------------------------------------------------------------
+    # Per-position σ_T / μ_T contributions (in base-currency units).
+    # Used to build total_vol_T / total_drift_T in every branch below —
+    # see the docstring's "V3.9 ADDITION" section for why drift always
+    # sums exactly while volatility only sums under perfect correlation.
+    #   vol_T_i   = exposure_base × annualised_vol × √(T / 252)
+    #   drift_T_i = exposure_base × daily_mean × T
+    # -------------------------------------------------------------------
+    def _position_vol_T(p: dict) -> float:
+        return float(p['exposure_base']) * float(p['annualised_vol']) * np.sqrt(T / TRADING_DAYS_PER_YEAR)
+
+    def _position_drift_T(p: dict) -> float:
+        return float(p['exposure_base']) * float(p['daily_mean']) * T
+
+    # Drift is unconditionally exact — sum of means is always the mean of
+    # the sum, regardless of correlation. Computed once, used in every branch.
+    total_drift_T = sum(_position_drift_T(p) for p in positions)
+
     if len(positions) < 2:
         spot_risk['total_var_cov']           = spot_risk['total_var']
         spot_risk['diversification_benefit'] = 0.0
+        # 0 or 1 position: no correlation assumption needed either way —
+        # the simple sum IS the exact answer here.
+        spot_risk['total_vol_T']   = round(float(sum(_position_vol_T(p) for p in positions)), 2)
+        spot_risk['total_drift_T'] = round(float(total_drift_T), 2)
         return spot_risk
 
     returns_dict = {}
@@ -875,6 +960,11 @@ def _add_covariance_to_spot_risk(
     if len(returns_dict) < 2:
         spot_risk['total_var_cov']           = spot_risk['total_var']
         spot_risk['diversification_benefit'] = 0.0
+        # Insufficient aligned return data to build a correlation matrix —
+        # same perfect-correlation fallback as total_var itself, so the
+        # chart's std dev uses the same simple-sum assumption.
+        spot_risk['total_vol_T']   = round(float(sum(_position_vol_T(p) for p in positions)), 2)
+        spot_risk['total_drift_T'] = round(float(total_drift_T), 2)
         return spot_risk
 
     corr_matrix, corr_ccys = build_correlation_matrix(returns_dict)
@@ -887,24 +977,34 @@ def _add_covariance_to_spot_risk(
     means = [data_by_ccy[c]['daily_mean']       for c in corr_ccys if c in data_by_ccy]
 
     # Add any currencies that had no returns series (fall back to simple contribution)
-    missing_var = sum(
-        data_by_ccy[c]['var']
-        for c in data_by_ccy
-        if c not in returns_dict
-    )
+    missing_ccys = [c for c in data_by_ccy if c not in returns_dict]
+    missing_var  = sum(data_by_ccy[c]['var'] for c in missing_ccys)
+    # Same "missing data" fallback, but for σ_T rather than VaR — added to
+    # the exact covariance-adjusted portfolio_vol_T below in the same
+    # simple-sum way missing_var is added to total_var_cov.
+    missing_vol_T = sum(_position_vol_T(data_by_ccy[c]) for c in missing_ccys)
 
     if len(sig) >= 2:
-        total_var_cov, _ = calculate_portfolio_var_cov(
+        # V3.9: calculate_portfolio_var_cov now returns a 4-tuple — the two
+        # new values (portfolio_vol_T, portfolio_drift_T) are the exact
+        # std dev / mean of the P&L distribution across the currencies that
+        # HAD usable return data (corr_ccys). See this function's docstring
+        # for how they combine with the "missing data" currencies below.
+        total_var_cov, _, portfolio_vol_T, _ = calculate_portfolio_var_cov(
             sig, vols, means, corr_matrix, confidence, T
         )
         total_var_cov += missing_var
+        total_vol_T = portfolio_vol_T + missing_vol_T
     else:
         total_var_cov = spot_risk['total_var']
+        total_vol_T   = sum(_position_vol_T(p) for p in positions)
 
     spot_risk['total_var_cov']           = round(float(total_var_cov), 2)
     spot_risk['diversification_benefit'] = round(
         float(max(spot_risk['total_var'] - total_var_cov, 0.0)), 2
     )
+    spot_risk['total_vol_T']   = round(float(total_vol_T),   2)
+    spot_risk['total_drift_T'] = round(float(total_drift_T), 2)
     return spot_risk
 
 
@@ -1622,6 +1722,15 @@ def calculate_consolidated_portfolio_var(
             'methodology':        str,     # 'exact_individual_position_min_t'
             'n_positions':        int,     # total individual positions in matrix
             'position_breakdown': list,    # one entry per individual position
+
+            # V3.9 additions — mean/std of the portfolio's P&L distribution,
+            # exposed so the frontend can render an exact loss-distribution
+            # chart (bell curve + shaded tail) without recomputing anything:
+            'portfolio_vol_T':    float,   # √(sᵀ Σ s) — P&L std dev, base ccy
+            'portfolio_drift_T':  float,   # sᵀ μ_T    — P&L mean,   base ccy
+            # Together: P&L ~ N(portfolio_drift_T, portfolio_vol_T²), and the
+            # VaR cutoff on that distribution sits at exactly
+            # (portfolio_drift_T − z_score × portfolio_vol_T) = −total_var_raw.
         }
 
         position_breakdown entries (sorted by |signed_exposure_base| descending):
@@ -1681,7 +1790,15 @@ def calculate_consolidated_portfolio_var(
     daily_means  = [p['daily_mean']   for p in all_positions]
     t_values     = [p['t_days']       for p in all_positions]
 
-    var_f, var_r = calculate_portfolio_var_cov_mixed_t(
+    # V3.9: calculate_portfolio_var_cov_mixed_t now returns a 4-tuple
+    # (var_floored, var_raw, portfolio_vol_T, portfolio_drift_T). The two new
+    # values fully characterise the portfolio's combined P&L distribution —
+    # P&L ~ N(portfolio_drift_T, portfolio_vol_T²) — and are captured here
+    # (rather than discarded) so they can be returned in this function's
+    # output dict below for the Consolidated Portfolio VaR loss-distribution
+    # chart. See var_engine.calculate_portfolio_var_cov_mixed_t's docstring
+    # for the full derivation of what these two values represent.
+    var_f, var_r, portfolio_vol_T, portfolio_drift_T = calculate_portfolio_var_cov_mixed_t(
         signed_exposures_base = signed_exps,
         ann_vols              = ann_vols_lst,
         daily_means           = daily_means,
@@ -1716,6 +1833,18 @@ def calculate_consolidated_portfolio_var(
         'methodology':        'exact_individual_position_min_t',
         'n_positions':        n,
         'position_breakdown': position_breakdown,
+
+        # --- V3.9: loss-distribution chart parameters ---
+        # portfolio_vol_T / portfolio_drift_T fully characterise the
+        # portfolio's combined P&L distribution: P&L ~ N(portfolio_drift_T,
+        # portfolio_vol_T²). dashboard_engine.py packages these two numbers
+        # (plus the confidence level and z-score it already computes) into
+        # the 'distribution' output key, and the frontend draws an exact
+        # normal-distribution bell curve with a shaded loss tail beyond the
+        # VaR cutoff — no separate computation, just the mean/std that were
+        # already derived above as part of producing total_var itself.
+        'portfolio_vol_T':    round(float(portfolio_vol_T),   2),
+        'portfolio_drift_T':  round(float(portfolio_drift_T), 2),
     }
 
 
@@ -1903,7 +2032,18 @@ def calculate_cumulative_period_vars(
         # --- Compute consolidated VaR for this period ---
         # Exact min(Ti,Tj) formula: Σ[i,j] = ρ[i,j] × σᵢ_daily × σⱼ_daily × min(Tᵢ,Tⱼ)
         # Portfolio VaR = Z × √(sᵀ Σ s) − sᵀ μ_T
-        var_f, var_r = calculate_portfolio_var_cov_mixed_t(
+        # V3.9: calculate_portfolio_var_cov_mixed_t now returns a 4-tuple
+        # (var_floored, var_raw, portfolio_vol_T, portfolio_drift_T). The two
+        # new values (mean/std of THIS period's P&L distribution) are
+        # discarded here with '_' — the Risk Dashboard's period view doesn't
+        # currently render a distribution chart, only the Cash Book Risk and
+        # Consolidated Portfolio VaR cards do (see calculate_consolidated_
+        # portfolio_var and _add_covariance_to_spot_risk). A per-period
+        # distribution chart would be a natural, low-effort future addition
+        # here, since these two values are already computed on every call —
+        # just capture them instead of discarding, and thread them into this
+        # function's per-period output dict below.
+        var_f, var_r, _, _ = calculate_portfolio_var_cov_mixed_t(
             signed_exposures_base = [p['signed_base'] for p in period_positions],
             ann_vols              = [p['ann_vol']     for p in period_positions],
             daily_means           = [p['daily_mean']  for p in period_positions],
@@ -2227,6 +2367,10 @@ def calculate_fx_var(
 
         # Section 1: standalone spot book VaR (unchanged from V1 per-position).
         # V2.2 additions: total_var_cov, diversification_benefit.
+        # V3.9 additions: total_vol_T, total_drift_T — mean/std of the cash
+        # book's P&L distribution, consumed by dashboard_engine.py to power
+        # the Cash Book Risk loss-distribution chart (see
+        # _add_covariance_to_spot_risk's docstring for full details).
         'spot_risk': spot_result,
 
         # Section 2: unified bucketed VaR — cash in Bucket 1 + all forwards.

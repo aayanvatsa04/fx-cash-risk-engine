@@ -199,6 +199,35 @@ while consolidated_var uses each position's actual T. This mismatch slightly
 overstates the gross baseline (bucket midpoints can be larger than actual T for
 positions early in a bucket), making risk reduction look marginally better than
 strict apples-to-apples. This is disclosed in the UI tooltip.
+
+=== LOSS-DISTRIBUTION CHART (V3.9) ===
+
+The Cash Book Risk and Consolidated Portfolio VaR cards each display a
+normal-distribution "loss distribution" bell curve, with the region beyond
+the VaR cutoff shaded to visualise what the VaR figure actually means: the
+boundary beyond which there is a (1 − confidence) chance of a larger loss.
+
+This module does not compute the curve itself (that is a display concern,
+handled client-side in calculator.html using the standard Gaussian PDF
+formula — a generic, well-known statistical formula, not proprietary VaR
+math). What this module DOES do is package the two numbers that fully
+describe each card's underlying distribution:
+
+    mean    = portfolio drift over the relevant horizon(s)
+    std_dev = portfolio volatility over the relevant horizon(s)
+
+Both were already computed inside var_engine.py's covariance functions
+(calculate_portfolio_var_cov / calculate_portfolio_var_cov_mixed_t) as
+intermediate steps toward the VaR figure itself, and were simply being
+discarded before V3.9. Exposing them here — rather than having the frontend
+try to reconstruct them, or having this module re-derive them — preserves
+the project's single-source-of-truth principle: var_engine.py computes the
+distribution's mean/std exactly once, and every consumer (the VaR number,
+and now the chart) reads the same values. See the 'distribution' key built
+in prepare_dashboard_data (Step 3b) for the exact structure sent to the
+frontend, and exposure_engine.py's "Loss-distribution chart parameters
+(V3.9)" module docstring section for the full chain from var_engine.py
+through to this module.
 """
 
 import math
@@ -252,7 +281,9 @@ def prepare_dashboard_data(var_result: dict) -> dict:
 
     Returns:
         A dict with keys: base_ccy, confidence, z_score, summary, buckets,
-        cumulative_periods, simulation_params, errors.
+        cumulative_periods, simulation_params, distribution, errors.
+        See this function's "Step 3b" section below for the 'distribution'
+        key's structure (V3.9 loss-distribution chart parameters).
     """
     confidence  = float(var_result.get('confidence', 0.95))
     base_ccy    = var_result.get('base_ccy', '')
@@ -346,6 +377,61 @@ def prepare_dashboard_data(var_result: dict) -> dict:
     )
 
     # -----------------------------------------------------------------------
+    # Step 3b: Loss-distribution chart parameters (V3.9).
+    #
+    # Two portfolio-level VaR figures — Cash Book Risk and Consolidated
+    # Portfolio VaR — are each backed by an exact normal distribution:
+    #     P&L ~ N(mean, std_dev²)
+    # where mean/std_dev were computed by var_engine.py's covariance
+    # functions as intermediate steps toward the VaR number itself (see
+    # exposure_engine.py's "Loss-distribution chart parameters (V3.9)" module
+    # docstring section for the full chain). This function does NO new
+    # financial math here — it only reads the two already-computed numbers
+    # per card and packages them, exactly like every other value in this
+    # 'summary'-adjacent block above.
+    #
+    # The frontend (calculator.html) uses {mean, std_dev, var, confidence}
+    # together with the already-provided top-level 'z_score' to draw a bell
+    # curve and shade the tail beyond the VaR cutoff, which always sits at
+    # exactly (mean − z_score × std_dev) on the P&L axis — this is the same
+    # cutoff, by construction, as (−var) when var is the UN-floored raw VaR,
+    # and is very close to −var when var was floored at 0 (a floored VaR
+    # means the cutoff is on the gaining side, i.e. this loss distribution's
+    # tail begins at a positive P&L value — the chart still draws correctly
+    # in that case, it just shows the shaded "loss" region starting above 0).
+    #
+    # 'available' is False when there is no meaningful book to chart (no
+    # cash positions, or zero portfolio positions) — the frontend uses this
+    # to hide the chart entirely rather than drawing a degenerate flat line.
+    # -----------------------------------------------------------------------
+    spot_risk_dict   = var_result.get('spot_risk', {})
+    consolidated_dict = var_result.get('consolidated_var', {})
+
+    cash_book_distribution = {
+        'available':   bool(spot_risk_dict.get('positions')),
+        'mean':        round(float(spot_risk_dict.get('total_drift_T', 0.0)), 2),
+        'std_dev':     round(float(spot_risk_dict.get('total_vol_T',   0.0)), 2),
+        'var':         round(spot_book_var, 2),
+        'confidence':  round(confidence, 4),
+        # T used for this card — the user-adjustable Cash VaR Horizon
+        # dropdown (var_result['cash_horizon']), NOT the fixed
+        # CASH_CONSOLIDATED_T_DAYS used elsewhere in the app.
+        'horizon_days': int(var_result.get('cash_horizon', 0)),
+    }
+
+    consolidated_portfolio_distribution = {
+        'available':   bool(consolidated_dict.get('n_positions', 0) > 0),
+        'mean':        round(float(consolidated_dict.get('portfolio_drift_T', 0.0)), 2),
+        'std_dev':     round(float(consolidated_dict.get('portfolio_vol_T',   0.0)), 2),
+        'var':         round(consolidated_var, 2),
+        'confidence':  round(confidence, 4),
+        # No single horizon_days here — every position keeps its own actual
+        # settlement T inside the exact min(Ti,Tj) covariance calculation,
+        # so there is no one T that describes "the" horizon for this card.
+        'horizon_days': None,
+    }
+
+    # -----------------------------------------------------------------------
     # Step 4: Collect any engine errors to surface in the UI.
     # -----------------------------------------------------------------------
     errors = []
@@ -399,6 +485,16 @@ def prepare_dashboard_data(var_result: dict) -> dict:
             'currency_delta_max':  +0.10,   # +10%: selected currency appreciates 10%
             'vol_delta_min':       -0.25,   # −25%: volatility regime calms significantly
             'vol_delta_max':       +0.25,   # +25%: volatility regime spikes (stress)
+        },
+
+        # V3.9 ADDITION: loss-distribution chart parameters for the Cash Book
+        # Risk and Consolidated Portfolio VaR cards. Each sub-dict is
+        # {available, mean, std_dev, var, confidence, horizon_days} — see
+        # this function's "Step 3b" comment block above for the full
+        # derivation and the frontend rendering contract.
+        'distribution': {
+            'cash_book':              cash_book_distribution,
+            'consolidated_portfolio': consolidated_portfolio_distribution,
         },
 
         'errors': errors,
