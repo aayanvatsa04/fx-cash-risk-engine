@@ -125,13 +125,16 @@ click. Section 4 is triggered separately on demand via a dedicated button
   candidate (O(N) engine calls), which is too expensive to include on every
   Calculate click.
 
-  **Algorithm (three steps):**
+  **Algorithm (four steps):**
   1. *Identify candidates* (`_identify_hedge_candidates()` in `exposure_engine.py`):
      group forward exposures by (currency, bucket), sum signed FCY notionals within
      each group. Each group with non-trivial net exposure becomes one candidate —
      a proposed forward in the exact opposite direction at bucket midpoint T.
      Cash is intentionally excluded: it is a liquid asset already held, not a
-     forward obligation that needs hedging.
+     forward obligation that needs hedging. Cash IS included in every Portfolio
+     VaR measurement throughout the hedge sequence — it enters the covariance
+     matrix at T=CASH_CONSOLIDATED_T_DAYS alongside all forwards and proposed
+     hedges, so its natural offset against forward obligations is always captured.
   2. *Rank candidates*: primary sort by absolute Component CFaR of the currency
      (from the 'all' period, descending) — the same ranking that drives the Risk
      Dashboard Component CFaR bars, so the two sections are visually consistent.
@@ -139,26 +142,46 @@ click. Section 4 is triggered separately on demand via a dedicated button
      CFaR is the right ranking signal because it already encodes cross-currency
      covariance: a large-notional currency that diversifies against another will
      rank lower than a smaller currency driving marginal portfolio risk.
-  3. *Apply cumulatively*: add each hedge to the running exposure list in ranked
-     order, re-running the full min(Tᵢ,Tⱼ) covariance matrix after each one.
-     This is necessary because the covariance structure changes as hedges are
-     applied — the marginal reduction of hedge N depends on hedges 1…N-1 already
-     being in place. Simple subtraction of Component CFaRs would give wrong answers.
+  3. *Greedy cumulative pass* (`_run_cumulative_hedge_sequence()`): add each hedge
+     to the running exposure list in ranked order, re-running the full min(Tᵢ,Tⱼ)
+     covariance matrix after each one. This is necessary because the covariance
+     structure changes as hedges are applied — the marginal reduction of hedge N
+     depends on hedges 1…N-1 already being in place. Rows where marginal_reduction_abs
+     < 0 (hedge increases VaR due to changed covariance structure) are flagged
+     amber in the UI — they are honest, informative output, not errors.
+  4. *Iterative filtered pass* (`_run_filtered_hedge_pass()`): remove counterproductive
+     candidates from the greedy sequence and re-run until every remaining hedge
+     reduces VaR, iterating at most N times (N = candidate count — provably
+     terminates). Returns a second, clean sequence where every row has
+     marginal_reduction_abs >= 0.
 
-  **Counterproductive hedge detection:** when a candidate's marginal VaR reduction
-  is negative (the hedge increases portfolio risk due to changed covariance
-  structure), the row is flagged in amber with a ⚠ badge and "adds risk" label.
-  The summary strip shows "Optimal Hedged VaR (stop at rank N)" rather than
-  "Fully Hedged VaR", directing the treasurer to the actual minimum-risk stopping
-  point. This is a known property of the greedy sequential algorithm: the baseline
-  Component CFaR ranking is computed on the original portfolio and becomes stale
-  as hedges are applied — a future improvement could re-rank after each step.
+  **Two-table output and comparison panel (Option 2):** the UI shows both sequences
+  side by side so a treasurer can compare them directly. A comparison panel at the
+  top gives the headline figures (baseline VaR, greedy result with amber count,
+  filtered result with iteration count). The greedy table follows with amber rows
+  intact. A methodology note explains the algorithm's limitations. The filtered
+  table follows with all rows teal, re-ranked 1–N within the clean list.
+
+  **IMPORTANT — the filtered sequence is NOT guaranteed to be globally optimal.**
+  Removing a counterproductive candidate can change the covariance environment for
+  subsequent hedges, potentially making them more or less effective. In some
+  portfolios the greedy total may actually produce more reduction than the filtered
+  total. True global optimisation (evaluating all 2^N candidate subsets) is the
+  planned Option 3 upgrade — for N ≤ 8 this is at most 256 engine calls, which
+  is computationally feasible.
+
+  **`recommend_hedges()` response keys:**
+  - `recommendations` — greedy sequence (unchanged, backward-compatible)
+  - `fully_hedged_var` — greedy fully hedged VaR (unchanged, backward-compatible)
+  - `filtered_recommendations` — clean filtered sequence, all marginals >= 0
+  - `comparison` — side-by-side summary: greedy and filtered counts, VaRs,
+    reduction percentages, removed candidates list, iteration count
 
   **PoC simplifications disclosed in the UI:**
   - Forward rate ≈ spot rate (interest rate parity not modelled)
   - Settlement dates are bucket midpoint T (e.g. 42 days for Bucket 2), not
     the theoretically optimal exposure-weighted average T within the bucket
-  - Cash positions excluded from candidates
+  - Cash positions excluded from candidates (but included in all VaR measurements)
 
   **Mathematical validity:** treating a hedging forward as a regular opposing
   exposure in the signed exposure vector is not an approximation — it is exact.
@@ -1023,6 +1046,7 @@ question of where a new row goes.
 | Counterproductive hedge visual warning added — rows where `marginal_reduction_abs < 0` (hedge increases portfolio VaR due to changed covariance structure after prior hedges) are flagged in amber: row tint, ⚠ rank badge, amber "adds risk" label in the marginal column | After verifying hedge recommendation output on a real portfolio, rank 7 (AUD) produced a marginal reduction of −SGD 379 — the hedge increased VaR by 0.4%. This is a known property of the greedy sequential algorithm: the ranking uses baseline Component CFaR, which becomes stale as hedges are applied and the portfolio covariance structure changes. The summary strip now distinguishes "Optimal Hedged VaR (stop at rank N)" from "Fully Hedged VaR" when counterproductive rows exist, directing the treasurer to the actual minimum-risk stopping point. Frontend-only (`calculator.html`) — no engine changes. |
 | `getHedgeRecommendations()` DOM selector bug fixed — wrong class names (`.cash-row`, `.cash-ccy` etc.), wrong `toRawNumber()` usage (passed `.value` string instead of DOM element), wrong element IDs (`baseCurrency` → `baseCcy`, `period` → `lookback`) | Button was silently collecting zero positions due to non-existent class selectors, causing an early return before any network call fired. Root cause: function was written without reading the actual DOM structure — input rows are `<div class="grid-row">` inside `#cashBody`/`#expBody`, with inputs accessed via element ID (`cashCcy-N`, `cashBal-N` etc.), not via class selectors. Fixed to mirror `calculate()` exactly, with a detailed comment explaining the DOM pattern for future developers. |
 | `engine_runner.py` expanded from 3 sections to 8 — now covers every engine output at the terminal level | New sections: [S1b] Cash Sensitivity source data verification (applies the same scenario arithmetic in Python to confirm what the browser will show), [S3b] Gross Cash Attribution (confirms fixed T=10 independent of `cash_horizon`), [S4] Consolidated VaR (full position breakdown), [S5] Cumulative Period VaRs + Component CFaR (verifies Euler identity Σ component_var = period_var for every period, vol_part/drift_part decomposition, and the critical cross-check that 'all' period = consolidated_var), [S6] Hedge Recommendations (all mathematical invariants A–G including cross-check of baseline_var against consolidated_var). Each section returns a boolean; a final pass/fail summary table prints at the bottom. S1 sanity check A updated from absolute threshold (< 1 SGD) to 0.01% relative tolerance to handle cross-rate rounding (MYR/SGD via USD cross-multiplication leaves a ~2 SGD difference on 5mn MYR balance — not an engine error, just stored spot_rate precision). |
+| Iterative filtered hedge pass added — Option 2 (V3.8) — two new private helpers `_run_cumulative_hedge_sequence()` and `_run_filtered_hedge_pass()` in `exposure_engine.py`; `recommend_hedges()` now returns both greedy and filtered sequences plus a `comparison` block; UI updated to a three-panel layout (comparison panel + greedy table + filtered table) | After verifying the greedy sequence on a real portfolio, the AUD candidate was counterproductive (+SGD 379 marginal VaR increase) because the baseline Component CFaR ranking became stale after prior hedges restructured the covariance matrix. The filtered pass iteratively removes counterproductive candidates and re-runs the cumulative sequence until clean — terminating in at most N iterations (provably, since each iteration removes at least one candidate from an N-candidate list). The filtered sequence is NOT guaranteed to be globally optimal: removing a counterproductive candidate can make subsequent hedges more or less effective depending on covariance interactions. Both sequences are shown side by side with a methodology note explaining this caveat. True global optimisation (all 2^N subsets, at most 256 calls for N ≤ 8) is planned as Option 3. All existing response keys (`recommendations`, `fully_hedged_var`, `baseline_var`, `errors`) unchanged — backward-compatible. New keys: `filtered_recommendations`, `comparison`. 11 new pytest tests added (85 total, up from 74), all passing. `engine_runner.py` [S6] updated with sanity checks A–K covering both sequences. |
 | Loss Distribution Chart added to Cash Book Risk and Consolidated Portfolio VaR (V3.9) — normal-distribution bell curve with a shaded loss tail beyond the VaR cutoff and a dashed cutoff line, rendered by a new shared `renderVarDistributionChart()` in `calculator.html` | Mentor feedback: a raw VaR number doesn't convey what "95% confidence" actually means to a reader unfamiliar with the methodology — a visual showing the shaded "5% chance of a worse loss" region makes the concept immediately intuitive. Backend change: `var_engine.py`'s `calculate_portfolio_var_cov()` and `calculate_portfolio_var_cov_mixed_t()` now return a 4-tuple `(var_floored, var_raw, portfolio_vol_T, portfolio_drift_T)` instead of 2 — the two new values were always computed internally on the way to the VaR figure and are now exposed instead of discarded, so no covariance math is duplicated anywhere else in the stack. Every existing call site in `exposure_engine.py` was updated to match the new signature (two call sites needed the new values — `_add_covariance_to_spot_risk()` and `calculate_consolidated_portfolio_var()` — and two didn't, discarding them with `_`). `dashboard_engine.py` adds a new `distribution` output key packaging `{available, mean, std_dev, var, confidence, horizon_days}` per card — pure transformation, no new math, consistent with that module's existing charter. Scoped to these two cards only in this pass; Bucketed Risk Detail (per-bucket/currency) and an overlaid before/after hedge comparison were both considered and deliberately deferred as natural follow-ons once this pattern was proven. Verified with real functional tests at every layer (not just read-through): the covariance functions' mean/std exactly reproduce the VaR cutoff to floating-point precision; `_add_covariance_to_spot_risk`'s three branches (single position, missing-returns-data fallback, real covariance) are internally consistent; a full `calculate_fx_var` → `prepare_dashboard_data` run with a synthetic mixed cash+forward portfolio populates both distribution blocks correctly; and the extracted JS rendering function was run under Node with lightweight Chart.js/DOM stubs across 7 scenarios. Branch-worthy (`var_engine.py`, `exposure_engine.py`, `dashboard_engine.py`, `calculator.html` all touched) — `dashboard.js` untouched, since both cards' STATIC content (which now includes their loss-distribution chart) is owned by `calculator.html`, not the Risk Dashboard module. |
 | "Expected: {value}" label added to both Loss Distribution charts, centred under the curve's own peak; chart caption updated to restate the same figure in words | During review, the curve's peak not sitting under the P&L = 0 breakeven line was flagged as looking like a possible bug. Investigation (pixel-measuring two screenshots against the actual mean/std values behind them) confirmed the peak was rendering exactly at the mathematically correct position in both cases — dead centre of the `mean ± 4σ` plotted range — and the apparent "off-centre" look was simply the 0 gridline sitting away from centre, which is the expected result whenever a portfolio's historical currency drift isn't exactly zero (the normal case for real market data). Rather than leave this as something a reader has to ask about, the peak's value is now stated directly in-chart via a small "Expected: {value}" label positioned at a fixed 35%-of-height row (so it clears both the top VaR-cutoff label and the bottom axis ticks regardless of curve width/height), and restated in words in the caption sentence below the chart. Frontend-only (`calculator.html`) — no engine or Python changes, since `mean` was already being sent to the frontend as part of V3.9 above. Re-verified across the same 7 Node-runtime scenarios used for the base chart, confirming the label text and position are correct at every mean/std/confidence combination tested, including a `mean = 0` exact case and a floored-VaR edge case. |
 | Automated pytest test suite added under `tests/`, plus a GitHub Actions workflow at `.github/workflows/tests.yml` that runs it on every push and pull request | Prompted directly by a gap found during the loss distribution chart's own development: every manual check up to that point had only ever used the default 95 percent confidence level, so nothing had actually confirmed the engine behaves correctly at 90 percent or 99 percent too. New `tests/conftest.py` provides fixed, made up market data and a frozen calendar date, so the whole suite runs in a few seconds with no network access needed and always produces the same result. Covers `var_engine.py`'s core formulas including the exact cutoff identity the loss distribution chart depends on, `exposure_engine.py`'s full pipeline parametrized across all three confidence levels plus the specific edge cases found earlier in development (floored VaR, an empty portfolio, a single position portfolio, one currency's fetch failing), and `dashboard_engine.py`'s distribution output key. Writing this test suite directly caught and fixed one real production bug in `calculate_consolidated_portfolio_var`, where the empty portfolio early return branch had been left without the `portfolio_vol_T`/`portfolio_drift_T` keys the non empty branch always includes, an inconsistency introduced during the original V3.9 change and never previously noticed since it only manifests for a portfolio with zero positions. `requirements-dev.txt` added to list test only dependencies separately from `requirements.txt`, which Render still only installs the latter of. `engine_runner.py` deliberately left out of this automated pipeline, since it depends on live market data and is meant for a human to read by hand; see the new README section "Testing and Continuous Integration" for the full division of responsibility between the two. |
