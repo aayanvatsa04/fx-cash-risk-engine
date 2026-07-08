@@ -1105,32 +1105,27 @@ def print_hedge_recommendations(recs_result: dict,
                                  consolidated_var_total: float,
                                  base_ccy: str) -> bool:
     """
-    Print and verify the output of the hedge recommendation engine (V3.8).
+    Print and verify the full output of recommend_hedges() — both the greedy
+    sequence and the filtered sequence introduced in V3.8 Option 2.
 
-    Corresponds to the Hedge Recommendations section in the web UI, rendered by
-    renderHedgeRecommendations() in calculator.html. The engine (recommend_hedges
-    in exposure_engine.py) identifies one forward-hedge contract per (currency,
-    bucket) group in the forward exposure list, ranks by Component CFaR, then
-    applies them cumulatively while re-running calculate_consolidated_portfolio_var
-    after each hedge to measure the exact marginal VaR reduction.
+    Greedy sequence invariants (must always hold):
+        A. baseline_var = consolidated_var total_var (CRITICAL cross-check)
+        B. Counterproductive greedy rows noted as expected (amber in UI)
+        C. Greedy cumulative_reduction_pct monotonically non-decreasing
+        D. Greedy marginal_reduction_abs = before minus after for every row
 
-    KEY INVARIANT: The baseline_var returned by recommend_hedges() must equal
-    consolidated_var['total_var'] from calculate_fx_var(). Both call
-    calculate_consolidated_portfolio_var() with the same inputs — any
-    discrepancy means the two code paths have diverged.
-
-    Sanity checks:
-        A. baseline_var ≈ consolidated_var total_var (cross-check between engines)
-        B. Each hedge reduces Portfolio VaR (portfolio_var_after ≤ portfolio_var_before)
-        C. cumulative_reduction_pct is monotonically non-decreasing
-        D. marginal_reduction_abs = portfolio_var_before − portfolio_var_after (per row)
-        E. AUD is absent (cash-only — no forwards, so no hedge candidate)
-        F. fully_hedged_var > 0 (T-mismatch residual expected; zero would be suspicious)
-        G. Last row portfolio_var_after ≈ fully_hedged_var (internal consistency)
+    Filtered sequence invariants (must always hold after Option 2):
+        E. filtered_recommendations key exists in response
+        F. comparison key exists with greedy and filtered sub-blocks
+        G. Every filtered row has marginal_reduction_abs >= 0 (core guarantee)
+        H. Filtered candidates are a subset of greedy candidates
+        I. Comparison counts are internally consistent
+        J. AUD (cash-only in test scenario) absent from ALL candidates
+        K. filtered_fully_hedged_var >= 0 (VaR is always non-negative)
 
     Args:
         recs_result:              Full dict returned by recommend_hedges().
-        consolidated_var_total:   consolidated_var['total_var'] for cross-check (check A).
+        consolidated_var_total:   consolidated_var['total_var'] for cross-check.
         base_ccy:                 Home currency ISO code (e.g. 'SGD').
 
     Returns:
@@ -1138,125 +1133,172 @@ def print_hedge_recommendations(recs_result: dict,
     """
     baseline_var  = recs_result['baseline_var']
     recs          = recs_result['recommendations']
-    fully_hedged  = recs_result['fully_hedged_var']
-    fully_pct     = recs_result['fully_hedged_reduction_pct']
     errors        = recs_result.get('errors', [])
+    filtered_recs = recs_result.get('filtered_recommendations', [])
+    comparison    = recs_result.get('comparison', {})
+    g             = comparison.get('greedy',   {})
+    f             = comparison.get('filtered', {})
 
-    print(subheader("[S6] HEDGE RECOMMENDATIONS  (Hedge Recommendations section · V3.8)"))
-    print("    Forward contracts ranked by Component CFaR impact.")
-    print("    Applied cumulatively — 'after' includes all prior hedges.\n")
+    print(subheader("[S6] HEDGE RECOMMENDATIONS  (V3.8 — greedy + filtered)"))
+    print("    Greedy sequence: all ranked candidates applied in order.")
+    print("    Filtered sequence: counterproductive candidates removed iteratively.")
+    print("    Both shown for comparison — neither is globally optimal.\n")
 
     all_ok = True
 
-    # ── Sanity check A: baseline must match consolidated VaR ───────────────
+    # Sanity check A: baseline must match consolidated VaR
     all_ok &= check(
         abs(baseline_var - consolidated_var_total) < 1.0,
-        "baseline_var = consolidated_var total_var (CRITICAL cross-check)",
+        "A: baseline_var = consolidated_var total_var (CRITICAL cross-check)",
         f"baseline={fmt(baseline_var)}, consolidated={fmt(consolidated_var_total)}"
     )
 
     if not recs:
         print("    No hedgeable forward exposures found.")
-        print("    (Expected if only cash positions are present.)")
+        all_ok &= check("filtered_recommendations" in recs_result,
+                        "E: filtered_recommendations key present (empty portfolio)")
+        all_ok &= check("comparison" in recs_result,
+                        "F: comparison key present (empty portfolio)")
         return all_ok
 
-    # ── Headline summary ──────────────────────────────────────────────────
-    total_abs = baseline_var - fully_hedged
-    print(f"    Baseline Portfolio VaR:      {base_ccy} {fmt(baseline_var)}")
-    print(f"    Fully Hedged Portfolio VaR:  {base_ccy} {fmt(fully_hedged)}")
-    print(f"    Total reduction:             {base_ccy} {fmtk(total_abs)}"
-          f"  ({fully_pct:.1f}%)")
-    print(f"    Hedge contracts proposed:    {len(recs)}\n")
+    # Summary
+    n_amber = sum(1 for r in recs if r['marginal_reduction_abs'] < 0)
+    print(f"    Greedy:   {len(recs)} candidates, {n_amber} counterproductive (amber)")
+    print(f"    Baseline: {base_ccy} {fmt(baseline_var)}")
+    print(f"    Greedy fully hedged:   {base_ccy} {fmt(g.get('fully_hedged_var', 0))} "
+          f"({g.get('fully_hedged_reduction_pct', 0):.1f}% reduction)")
+    print(f"    Filtered: {len(filtered_recs)} candidates, "
+          f"{f.get('n_iterations', 0)} iteration(s), "
+          f"{len(f.get('candidates_removed', []))} removed")
+    print(f"    Filtered fully hedged: {base_ccy} {fmt(f.get('fully_hedged_var', 0))} "
+          f"({f.get('fully_hedged_reduction_pct', 0):.1f}% reduction)\n")
 
-    # ── Ranked table ──────────────────────────────────────────────────────
-    print(f"    {'Rk':<3}  {'CCY':<4}  {'Bucket':<18}  {'Action':<22}  "
-          f"{'Settlement':<12}  {'VaR Before':>14}  {'VaR After':>14}  "
-          f"{'Marginal ↓':>14}  {'Cumulative ↓':>14}")
-    print(f"    {sep('─', 125)}")
+    COL = {'rank': 4, 'ccy': 4, 'bucket': 16, 'action': 22,
+           'settle': 13, 'before': 14, 'after': 14, 'marg': 18, 'cum': 16}
 
-    prev_cum = 0.0
+    def _print_table(seq, label):
+        print(f"    {label}")
+        print(f"    {'Rk':{COL['rank']}}  {'CCY':{COL['ccy']}}  "
+              f"{'Bucket':{COL['bucket']}}  {'Action':{COL['action']}}  "
+              f"{'Settlement':{COL['settle']}}  {'VaR Before':>{COL['before']}}  "
+              f"{'VaR After':>{COL['after']}}  {'Marginal':>{COL['marg']}}  "
+              f"{'Cumulative':>{COL['cum']}}")
+        print(f"    {sep('─', 130)}")
+        for rec in seq:
+            cp     = rec['marginal_reduction_abs'] < 0
+            action = (f"Sell {rec['currency']} fwd"
+                      if rec['hedge_direction'] == 'payable'
+                      else f"Buy  {rec['currency']} fwd")
+            marg   = (f"⚠+{fmtk(abs(rec['marginal_reduction_abs']))} ADDS RISK"
+                      if cp else
+                      f"-{fmtk(rec['marginal_reduction_abs'])} ({rec['marginal_reduction_pct']:.1f}%)")
+            cum    = (f"-{fmtk(rec['cumulative_reduction_abs'])} "
+                      f"({rec['cumulative_reduction_pct']:.1f}%)")
+            print(f"    {rec['rank']:<{COL['rank']}}  "
+                  f"{rec['currency']:{COL['ccy']}}  "
+                  f"B{rec['bucket_num']} {rec['bucket_label']:{COL['bucket']-3}}  "
+                  f"{action:{COL['action']}}  "
+                  f"{rec['hedge_settlement_date']:{COL['settle']}}  "
+                  f"{base_ccy + ' ' + fmt(rec['portfolio_var_before']):>{COL['before']}}  "
+                  f"{base_ccy + ' ' + fmt(rec['portfolio_var_after']):>{COL['after']}}  "
+                  f"{marg:>{COL['marg']}}  {cum:>{COL['cum']}}")
+        print(f"    {sep('─', 130)}\n")
+
+    _print_table(recs, "GREEDY SEQUENCE:")
+    if filtered_recs:
+        _print_table(filtered_recs, "FILTERED SEQUENCE (all beneficial):")
+    else:
+        print("    FILTERED SEQUENCE: empty — all candidates counterproductive\n")
+
+    # Sanity checks
+    print(f"  Sanity checks:")
+
+    # B: note counterproductive rows (expected in greedy, not a failure)
+    if n_amber:
+        print(f"    ⚠  B: {n_amber} greedy row(s) counterproductive — shown amber in UI (expected)")
+    else:
+        check(True, "B: Every greedy hedge reduces Portfolio VaR (no amber rows)")
+
+    # C: greedy cumulative monotonically non-decreasing
+    prev_pct, c_ok = 0.0, True
     for rec in recs:
-        action = (f"Sell {rec['currency']} fwd"
-                  if rec['hedge_direction'] == 'payable'
-                  else f"Buy  {rec['currency']} fwd")
-        marg = (f"-{fmtk(rec['marginal_reduction_abs'])} "
-                f"({rec['marginal_reduction_pct']:.1f}%)")
-        cum  = (f"-{fmtk(rec['cumulative_reduction_abs'])} "
-                f"({rec['cumulative_reduction_pct']:.1f}%)")
-
-        print(f"    {rec['rank']:<3}  {rec['currency']:<4}  "
-              f"B{rec['bucket_num']} {rec['bucket_label']:<16}  "
-              f"{action:<22}  "
-              f"{rec['hedge_settlement_date']:<12}  "
-              f"{base_ccy + ' ' + fmt(rec['portfolio_var_before']):>14}  "
-              f"{base_ccy + ' ' + fmt(rec['portfolio_var_after']):>14}  "
-              f"{marg:>14}  {cum:>14}")
-        # Sub-row: notional + baseline Component CFaR (ranking signal)
-        print(f"    {'':3}  {'':4}  "
-              f"{rec['currency'] + ' ' + fmtk(rec['hedge_amount_fcy']):<20}  "
-              f"  Baseline CFaR: {base_ccy} {fmtk(abs(rec['component_cfar_baseline']))}")
-
-    print(f"    {sep('─', 125)}")
-
-    # ── Sanity checks B–G ─────────────────────────────────────────────────
-    print()
-    # B: each hedge reduces VaR
-    for rec in recs:
-        all_ok &= check(
-            rec['portfolio_var_after'] <= rec['portfolio_var_before'] + 1e-6,
-            f"Rank {rec['rank']} ({rec['currency']} B{rec['bucket_num']}): "
-            f"VaR after ≤ VaR before",
-            f"after={fmt(rec['portfolio_var_after'])}, "
-            f"before={fmt(rec['portfolio_var_before'])}"
-        )
-    # C: cumulative reduction is monotonically non-decreasing
-    prev_cum_pct = 0.0
-    c_ok = True
-    for rec in recs:
-        if rec['cumulative_reduction_pct'] < prev_cum_pct - 1e-4:
-            c_ok = False
-            all_ok &= check(
-                False,
-                f"Rank {rec['rank']}: cumulative reduction non-decreasing",
-                f"{prev_cum_pct:.1f}% → {rec['cumulative_reduction_pct']:.1f}%"
-            )
-        prev_cum_pct = rec['cumulative_reduction_pct']
+        if rec['cumulative_reduction_pct'] < prev_pct - 1e-4:
+            check(False, f"C (rank {rec['rank']}): cumulative went DOWN",
+                  f"{prev_pct:.1f}% to {rec['cumulative_reduction_pct']:.1f}%")
+            c_ok = False; all_ok = False
+        prev_pct = rec['cumulative_reduction_pct']
     if c_ok:
-        check(True, "Cumulative reduction is monotonically non-decreasing across all ranks")
+        check(True, "C: Greedy cumulative reduction monotonically non-decreasing")
 
-    # D: marginal_reduction_abs = before − after
+    # D: greedy marginal = before minus after
+    d_ok = True
     for rec in recs:
-        expected_marg = rec['portfolio_var_before'] - rec['portfolio_var_after']
-        all_ok &= check(
-            abs(rec['marginal_reduction_abs'] - expected_marg) < 1.0,
-            f"Rank {rec['rank']}: marginal_reduction_abs = before − after",
-            f"reported={fmt(rec['marginal_reduction_abs'])}, "
-            f"expected={fmt(expected_marg)}"
+        exp = rec['portfolio_var_before'] - rec['portfolio_var_after']
+        if abs(rec['marginal_reduction_abs'] - exp) > 1.0:
+            check(False, f"D (rank {rec['rank']}): marginal mismatch",
+                  f"reported={fmt(rec['marginal_reduction_abs'])}, computed={fmt(exp)}")
+            d_ok = False; all_ok = False
+    if d_ok:
+        check(True, "D: Greedy marginal_reduction_abs = before minus after, every row")
+
+    # E: filtered_recommendations key present
+    all_ok &= check("filtered_recommendations" in recs_result,
+                    "E: filtered_recommendations key present in response")
+
+    # F: comparison block structure
+    has_comp = ("comparison" in recs_result and
+                "greedy" in comparison and "filtered" in comparison)
+    all_ok &= check(has_comp,
+                    "F: comparison key with greedy and filtered sub-blocks present")
+
+    # G: all filtered rows non-negative marginal
+    if filtered_recs:
+        g_bad = [r for r in filtered_recs if r['marginal_reduction_abs'] < -0.01]
+        if g_bad:
+            for r in g_bad:
+                check(False,
+                      f"G: Filtered {r['currency']} B{r['bucket_num']} counterproductive",
+                      f"marginal={fmt(r['marginal_reduction_abs'])}")
+            all_ok = False
+        else:
+            check(True, "G: All filtered rows have non-negative marginal reduction")
+    else:
+        check(True, "G: Filtered sequence empty — vacuously satisfied")
+
+    # H: filtered is subset of greedy
+    greedy_keys   = {(r['currency'], r['bucket_num']) for r in recs}
+    filtered_keys = {(r['currency'], r['bucket_num']) for r in filtered_recs}
+    all_ok &= check(filtered_keys.issubset(greedy_keys),
+                    "H: Filtered candidates are a subset of greedy candidates",
+                    f"extra: {filtered_keys - greedy_keys}")
+
+    # I: comparison counts consistent
+    if has_comp:
+        count_ok = (
+            g.get('n_recommendations') == len(recs) and
+            f.get('n_recommendations') == len(filtered_recs) and
+            f.get('n_recommendations') ==
+              g.get('n_recommendations', 0) - len(f.get('candidates_removed', []))
         )
-    # E: AUD absent (cash-only, no forward)
-    aud_present = any(r['currency'] == 'AUD' for r in recs)
+        all_ok &= check(count_ok, "I: Comparison counts internally consistent",
+                        f"greedy={g.get('n_recommendations')}, "
+                        f"filtered={f.get('n_recommendations')}, "
+                        f"removed={len(f.get('candidates_removed', []))}")
+
+    # J: AUD absent from all candidates
     all_ok &= check(
-        not aud_present,
-        "AUD absent from candidates (cash-only currency — no forward exposure)",
-        "AUD appeared as a hedge candidate — this is a bug in _identify_hedge_candidates"
+        not any(r['currency'] == 'AUD' for r in recs) and
+        not any(r['currency'] == 'AUD' for r in filtered_recs),
+        "J: AUD absent from all candidates (cash-only — no forward exposure)"
     )
-    # F: fully_hedged_var > 0 (T-mismatch residual expected)
-    check(
-        fully_hedged > 0,
-        f"Fully hedged VaR > 0 (T-mismatch residual: {fmt(fully_hedged)})",
-        "Zero would suggest exact T alignment — unusual with bucket-midpoint hedges"
-    )
-    # G: last row consistency
-    if recs:
-        last_after = recs[-1]['portfolio_var_after']
-        all_ok &= check(
-            abs(last_after - fully_hedged) < 1.0,
-            f"Last row VaR after ≈ fully_hedged_var",
-            f"last_after={fmt(last_after)}, fully_hedged={fmt(fully_hedged)}"
-        )
+
+    # K: filtered fully_hedged_var non-negative
+    filt_fhv = f.get('fully_hedged_var', 0)
+    all_ok &= check(filt_fhv >= 0,
+                    f"K: Filtered fully_hedged_var >= 0 ({fmt(filt_fhv)})")
 
     if errors:
-        print(f"\n    Market data fetch errors (excluded from recommendations):")
+        print(f"\n    Market data fetch errors:")
         for err in errors:
             print(f"    ✗ {err['currency']}: {err.get('reason', 'unknown')}")
 

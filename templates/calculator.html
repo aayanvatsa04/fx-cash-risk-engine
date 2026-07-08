@@ -2999,8 +2999,46 @@ async function getHedgeRecommendations() {
  * @param {Object} data - Full /recommend_hedges JSON response
  */
 function renderHedgeRecommendations(data) {
-  const { base_ccy, baseline_var, recommendations,
-          fully_hedged_var, fully_hedged_reduction_pct, errors } = data;
+  /**
+   * Renders the hedge recommendation output into #hedgeRecsCard.
+   *
+   * Three visual blocks, stacked vertically:
+   *
+   *   1. COMPARISON PANEL — the "show to superiors" headline element.
+   *      Baseline VaR → Greedy result (N contracts, X% reduction, amber row count)
+   *      → Filtered result (M contracts, Y% reduction, iteration count).
+   *      Communicates the algorithm's two outputs at a glance without requiring
+   *      the user to read the detail tables first.
+   *
+   *   2. GREEDY TABLE — labelled "Greedy Sequence (Component CFaR ranked)".
+   *      Full output including any amber counterproductive rows. Honest and
+   *      informative — the user sees the full picture including where the
+   *      greedy algorithm goes wrong. Identical display logic to the
+   *      previous single-table output, so no regression risk here.
+   *
+   *   3. FILTERED TABLE — labelled "Filtered Sequence (all hedges beneficial)".
+   *      All rows are teal (no amber). Re-ranked from 1 within the clean list.
+   *      A subtitle notes how many iterations were needed and which candidates
+   *      were removed, with a methodology note explaining the non-optimality caveat.
+   *
+   * === IMPORTANT NON-OPTIMALITY NOTE ===
+   *
+   * The filtered sequence is NOT guaranteed to produce better total VaR
+   * reduction than the greedy sequence. Removing a counterproductive candidate
+   * can change the covariance environment for subsequent hedges, potentially
+   * making them more or less effective. Both totals are shown neutrally in the
+   * comparison panel — the label "filtered" means "all shown hedges are
+   * individually beneficial", not "globally optimal". See the methodology note
+   * below the tables for the plain-English version of this caveat.
+   *
+   * @param {Object} data - Full /recommend_hedges JSON response, including
+   *                        recommendations, filtered_recommendations, comparison,
+   *                        baseline_var, fully_hedged_var, base_ccy, errors.
+   */
+  const {
+    base_ccy, baseline_var, recommendations, errors,
+    filtered_recommendations, comparison,
+  } = data;
 
   const card    = document.getElementById('hedgeRecsCard');
   const section = document.getElementById('results-hedge');
@@ -3017,205 +3055,262 @@ function renderHedgeRecommendations(data) {
     return;
   }
 
-  // ── Summary strip ─────────────────────────────────────────────────────────
-  // Shows the headline before/after at a glance, above the detail table.
-  // If the last hedge(s) are counterproductive (marginal < 0), the "fully
-  // hedged" VaR is NOT the minimum — the optimal stopping point is the last
-  // row with a positive marginal reduction. We surface this explicitly so
-  // the treasurer isn't misled into thinking they should execute all contracts.
-  const totalReductionAbs = baseline_var - fully_hedged_var;
+  // ── Helper: build one table of recommendation rows ─────────────────────────
+  // Used for both the greedy and filtered tables to avoid code duplication.
+  // The only differences between the two calls are the data source (greedy vs
+  // filtered) and whether amber counterproductive styling is applied.
+  function buildTable(recs, showAmber) {
+    const headerRow = `
+      <tr>
+        <th class="hrec-th">Rank</th>
+        <th class="hrec-th">Currency / Bucket</th>
+        <th class="hrec-th">Proposed Forward</th>
+        <th class="hrec-th">Settlement</th>
+        <th class="hrec-th">Portfolio VaR After</th>
+        <th class="hrec-th hrec-th-right">Marginal ↓</th>
+        <th class="hrec-th hrec-th-right">Cumulative ↓</th>
+      </tr>`;
 
-  // Find the optimal stopping point: the row with the lowest portfolio_var_after.
-  // This equals the last row with positive marginal reduction — but we compute it
-  // directly from the data rather than assuming the last positive-marginal row,
-  // in case a future engine version produces non-monotone behaviour for other
-  // reasons.
-  const optimalRec    = recommendations.reduce((best, r) =>
-    r.portfolio_var_after < best.portfolio_var_after ? r : best,
-    recommendations[0]
-  );
-  const hasCounterproductive = recommendations.some(r => r.marginal_reduction_abs < 0);
-  const optimalVar    = optimalRec.portfolio_var_after;
-  const optimalReduction = baseline_var - optimalVar;
-  const optimalPct    = (optimalReduction / baseline_var * 100).toFixed(1);
+    const bodyRows = recs.map((rec, i) => {
+      // Counterproductive styling only applied in the greedy table (showAmber=true).
+      // The filtered table never has counterproductive rows by construction, but
+      // we check explicitly anyway as a defensive guard against float edge cases.
+      const isCP = showAmber && rec.marginal_reduction_abs < 0;
+      const rowOpacity = 1 - (i / recs.length) * 0.5;
+      const rowBg = isCP
+        ? 'rgba(251,191,36,0.05)'
+        : `rgba(255,255,255,${(0.03 * rowOpacity).toFixed(3)})`;
 
-  // Fully hedged strip — use optimal VaR if different from fully_hedged_var
-  const displayVar    = hasCounterproductive ? optimalVar    : fully_hedged_var;
-  const displayPct    = hasCounterproductive ? optimalPct    : fully_hedged_reduction_pct.toFixed(1);
-  const displayAbs    = hasCounterproductive ? optimalReduction : totalReductionAbs;
-  const displayLabel  = hasCounterproductive
-    ? `Optimal Hedged VaR <span style="font-size:10px;color:var(--muted)">(stop at rank ${optimalRec.rank})</span>`
-    : 'Fully Hedged VaR';
+      // Plain-English direction:
+      //   payable    = we SELL FCY forward → hedges a net RECEIVABLE
+      //   receivable = we BUY FCY forward  → hedges a net PAYABLE
+      const hedgeLabel = rec.hedge_direction === 'payable'
+        ? `Sell ${rec.currency} fwd`
+        : `Buy ${rec.currency} fwd`;
 
-  const summaryHTML = `
-    <div style="display:flex;gap:24px;flex-wrap:wrap;margin-bottom:20px;
-                padding-bottom:16px;border-bottom:1px solid var(--border)">
-      <div>
-        <div style="font-family:var(--mono);font-size:10px;color:var(--muted);
-                    text-transform:uppercase;letter-spacing:0.08em">
-          Baseline Portfolio VaR
-        </div>
-        <div style="font-family:var(--mono);font-size:20px;color:var(--fg);
-                    font-weight:500;margin-top:2px">
-          ${base_ccy} ${fmt(baseline_var)}
-        </div>
-      </div>
-      <div style="display:flex;align-items:center;color:var(--muted);
-                  font-size:18px;padding-top:16px">→</div>
-      <div>
-        <div style="font-family:var(--mono);font-size:10px;color:var(--muted);
-                    text-transform:uppercase;letter-spacing:0.08em">
-          ${displayLabel}
-        </div>
-        <div style="font-family:var(--mono);font-size:20px;color:var(--accent);
-                    font-weight:500;margin-top:2px">
-          ${base_ccy} ${fmt(displayVar)}
-        </div>
-      </div>
-      <div style="display:flex;align-items:center;padding-top:16px">
-        <div style="background:rgba(74,222,128,0.08);border:1px solid var(--accent);
-                    border-radius:6px;padding:6px 12px;font-family:var(--mono);
-                    font-size:12px;color:var(--accent)">
-          ↓ ${base_ccy} ${fmtShort(displayAbs)} &nbsp;·&nbsp;
-          ${displayPct}% reduction
-        </div>
-      </div>
-      ${hasCounterproductive ? `
-      <div style="display:flex;align-items:center;padding-top:16px">
-        <div style="background:rgba(251,191,36,0.08);border:1px solid #fbbf24;
-                    border-radius:6px;padding:6px 12px;font-family:var(--mono);
-                    font-size:11px;color:#fbbf24">
-          ⚠ ${recommendations.filter(r => r.marginal_reduction_abs < 0).length}
-          hedge(s) below add risk — do not execute (amber rows)
-        </div>
-      </div>` : ''}
-    </div>`;
+      const notionalFCY  = `${rec.currency} ${fmtC(rec.hedge_amount_fcy)}`;
+      const notionalBase = `≈ ${base_ccy} ${fmtShort(Math.abs(rec.net_notional_base))}`;
 
-  // ── Ranked table ──────────────────────────────────────────────────────────
-  // One row per recommendation; rows are already sorted by rank from the engine.
-  const headerRow = `
-    <tr>
-      <th class="hrec-th">Rank</th>
-      <th class="hrec-th">Currency / Bucket</th>
-      <th class="hrec-th">Proposed Forward</th>
-      <th class="hrec-th">Settlement</th>
-      <th class="hrec-th">Portfolio VaR After</th>
-      <th class="hrec-th hrec-th-right">Marginal ↓</th>
-      <th class="hrec-th hrec-th-right">Cumulative ↓</th>
-    </tr>`;
+      const margAbsDisplay = isCP
+        ? `<span class="hrec-warn-val">+ ${base_ccy} ${fmtShort(Math.abs(rec.marginal_reduction_abs))}</span>`
+        : `<span class="hrec-reduction">${base_ccy} ${fmtShort(rec.marginal_reduction_abs)}</span>`;
+      const margPctDisplay = isCP
+        ? `<span class="hrec-warn-label">⚠ adds risk</span>`
+        : `<span class="hrec-sub">${rec.marginal_reduction_pct.toFixed(1)}%</span>`;
+      const rankDisplay = isCP
+        ? `<span class="hrec-rank-warn">⚠</span>`
+        : rec.rank;
 
-  const bodyRows = recommendations.map((rec, i) => {
-    // ── Row background ─────────────────────────────────────────────────────
-    // Negative-marginal rows (hedge increases VaR) get an amber tint instead
-    // of the standard graduated opacity. This makes them immediately visually
-    // distinct from the rows above without needing the user to read the number.
-    // Standard rows shade from lighter (rank 1, highest impact) to darker (last)
-    // to reinforce the "do this first, each subsequent adds less" message.
-    const isCounterproductive = rec.marginal_reduction_abs < 0;
-    const rowOpacity = 1 - (i / recommendations.length) * 0.5;
-    const rowBg = isCounterproductive
-      ? 'rgba(251,191,36,0.05)'     // amber tint — signals caution, not error
-      : `rgba(255,255,255,${(0.03 * rowOpacity).toFixed(3)})`;
-
-    // ── Direction label ────────────────────────────────────────────────────
-    // Plain-English direction from the treasurer's perspective:
-    //   hedge_direction = 'payable'    → proposed forward is a payable
-    //                                  = we SELL FCY (receive base ccy)
-    //                                  = hedges a net RECEIVABLE exposure
-    //                                  → label: "Sell CCY fwd"
-    //   hedge_direction = 'receivable' → proposed forward is a receivable
-    //                                  = we BUY FCY (pay base ccy)
-    //                                  = hedges a net PAYABLE exposure
-    //                                  → label: "Buy CCY fwd"
-    const hedgeLabel = rec.hedge_direction === 'payable'
-      ? `Sell ${rec.currency} fwd`
-      : `Buy ${rec.currency} fwd`;
-
-    // Format notional: FCY amount + SGD-equivalent for quick comparison
-    const notionalFCY  = `${rec.currency} ${fmtC(rec.hedge_amount_fcy)}`;
-    const notionalBase = `≈ ${base_ccy} ${fmtShort(Math.abs(rec.net_notional_base))}`;
-
-    // ── Marginal reduction display ─────────────────────────────────────────
-    // Negative marginal = this hedge increases portfolio VaR in the context of
-    // all previously applied hedges. This is NOT a data error — it is a genuine
-    // covariance effect: by the time the engine reaches this candidate, the
-    // portfolio structure has changed enough that this position was actually
-    // providing a small natural diversification benefit to the remaining
-    // unhedged positions. Hedging it out removes that benefit.
-    //
-    // Visual treatment: amber colour + "⚠ adds risk" label to make it
-    // unmissable. The treasurer should stop at the row above this one.
-    //
-    // Technical note: Component CFaR used for ranking is computed on the
-    // ORIGINAL (unhedged) portfolio. By the time this candidate is evaluated,
-    // earlier hedges have already changed the covariance structure — so the
-    // original ranking signal is no longer accurate for this position.
-    // This is a known limitation of the greedy sequential algorithm and is
-    // documented in README > Known Limitations.
-    const margAbsDisplay = isCounterproductive
-      ? `<span class="hrec-warn-val">+ ${base_ccy} ${fmtShort(Math.abs(rec.marginal_reduction_abs))}</span>`
-      : `<span class="hrec-reduction">${base_ccy} ${fmtShort(rec.marginal_reduction_abs)}</span>`;
-
-    const margPctDisplay = isCounterproductive
-      ? `<span class="hrec-warn-label">⚠ adds risk</span>`
-      : `<span class="hrec-sub">${rec.marginal_reduction_pct.toFixed(1)}%</span>`;
-
-    // Rank badge: standard number for normal rows, amber warning triangle for
-    // counterproductive rows — makes the issue visible at a glance even when
-    // the user is scanning the left column rather than reading every number.
-    const rankDisplay = isCounterproductive
-      ? `<span class="hrec-rank-warn">⚠</span>`
-      : rec.rank;
+      return `
+        <tr style="background:${rowBg}">
+          <td class="hrec-td hrec-rank">${rankDisplay}</td>
+          <td class="hrec-td">
+            <span class="hrec-ccy">${rec.currency}</span>
+            <span class="hrec-bucket">B${rec.bucket_num} · ${rec.bucket_label}</span>
+            <span class="hrec-sub">Component CFaR: ${base_ccy} ${fmtShort(Math.abs(rec.component_cfar_baseline))}</span>
+          </td>
+          <td class="hrec-td">
+            <span class="hrec-action">${hedgeLabel}</span>
+            <span class="hrec-sub">${notionalFCY}</span>
+            <span class="hrec-sub">${notionalBase}</span>
+          </td>
+          <td class="hrec-td">
+            <span class="hrec-date">${rec.hedge_settlement_date}</span>
+            <span class="hrec-sub">T = ${rec.hedge_settlement_t} trading days</span>
+          </td>
+          <td class="hrec-td">
+            <span class="hrec-var-after">${base_ccy} ${fmt(rec.portfolio_var_after)}</span>
+            <span class="hrec-sub">(was ${base_ccy} ${fmt(rec.portfolio_var_before)})</span>
+          </td>
+          <td class="hrec-td hrec-td-right">
+            ${margAbsDisplay}
+            ${margPctDisplay}
+          </td>
+          <td class="hrec-td hrec-td-right">
+            <span class="hrec-reduction">${base_ccy} ${fmtShort(rec.cumulative_reduction_abs)}</span>
+            <span class="hrec-sub">${rec.cumulative_reduction_pct.toFixed(1)}%</span>
+          </td>
+        </tr>`;
+    }).join('');
 
     return `
-      <tr style="background:${rowBg}">
-        <td class="hrec-td hrec-rank">${rankDisplay}</td>
-        <td class="hrec-td">
-          <span class="hrec-ccy">${rec.currency}</span>
-          <span class="hrec-bucket">B${rec.bucket_num} · ${rec.bucket_label}</span>
-          <span class="hrec-sub">Component CFaR: ${base_ccy} ${fmtShort(Math.abs(rec.component_cfar_baseline))}</span>
-        </td>
-        <td class="hrec-td">
-          <span class="hrec-action">${hedgeLabel}</span>
-          <span class="hrec-sub">${notionalFCY}</span>
-          <span class="hrec-sub">${notionalBase}</span>
-        </td>
-        <td class="hrec-td">
-          <span class="hrec-date">${rec.hedge_settlement_date}</span>
-          <span class="hrec-sub">T = ${rec.hedge_settlement_t} trading days</span>
-        </td>
-        <td class="hrec-td">
-          <span class="hrec-var-after">${base_ccy} ${fmt(rec.portfolio_var_after)}</span>
-          <span class="hrec-sub">(was ${base_ccy} ${fmt(rec.portfolio_var_before)})</span>
-        </td>
-        <td class="hrec-td hrec-td-right">
-          ${margAbsDisplay}
-          ${margPctDisplay}
-        </td>
-        <td class="hrec-td hrec-td-right">
-          <span class="hrec-reduction">${base_ccy} ${fmtShort(rec.cumulative_reduction_abs)}</span>
-          <span class="hrec-sub">${rec.cumulative_reduction_pct.toFixed(1)}%</span>
-        </td>
-      </tr>`;
-  }).join('');
+      <div class="hrec-table-wrap">
+        <table class="hrec-table">
+          <thead>${headerRow}</thead>
+          <tbody>${bodyRows}</tbody>
+        </table>
+      </div>`;
+  }
 
-  // ── Errors (market data fetch failures) ───────────────────────────────────
+  // ── Comparison panel ───────────────────────────────────────────────────────
+  // The headline "show to superiors" element — three columns: baseline, greedy
+  // result, filtered result. Communicates the key numbers without requiring the
+  // user to scroll through either detail table.
+  //
+  // Deliberately neutral: does NOT label either sequence as "better". The greedy
+  // sequence may actually produce more total reduction in some portfolios (see
+  // the non-optimality note above). Both are shown with their own numbers so
+  // the reader can judge.
+  const g = comparison?.greedy   || {};
+  const f = comparison?.filtered || {};
+  const hasAmber = (g.n_counterproductive || 0) > 0;
+
+  const removedStr = (f.candidates_removed || [])
+    .map(c => `${c.currency} B${c.bucket_num}`)
+    .join(', ') || 'none';
+
+  const comparisonHTML = `
+    <div style="margin-bottom:24px;padding-bottom:20px;border-bottom:2px solid var(--border)">
+      <div style="font-family:var(--mono);font-size:10px;color:var(--muted);
+                  text-transform:uppercase;letter-spacing:0.1em;margin-bottom:14px">
+        Algorithm Comparison
+      </div>
+      <div style="display:grid;grid-template-columns:auto 1fr 1fr;gap:0;
+                  font-family:var(--mono)">
+
+        <!-- Column headers -->
+        <div style="padding:6px 16px 6px 0;font-size:10px;color:var(--muted)"></div>
+        <div style="padding:6px 16px;font-size:10px;color:var(--muted);
+                    text-transform:uppercase;letter-spacing:0.08em;
+                    border-bottom:1px solid var(--border)">
+          Greedy Sequence
+        </div>
+        <div style="padding:6px 16px;font-size:10px;color:var(--muted);
+                    text-transform:uppercase;letter-spacing:0.08em;
+                    border-bottom:1px solid var(--border)">
+          Filtered Sequence
+        </div>
+
+        <!-- Baseline -->
+        <div style="padding:10px 16px 4px 0;font-size:10px;color:var(--muted)">
+          Baseline VaR
+        </div>
+        <div style="padding:10px 16px 4px;font-size:13px;color:var(--fg);font-weight:500">
+          ${base_ccy} ${fmt(baseline_var)}
+        </div>
+        <div style="padding:10px 16px 4px;font-size:13px;color:var(--fg);font-weight:500">
+          ${base_ccy} ${fmt(baseline_var)}
+        </div>
+
+        <!-- Contracts -->
+        <div style="padding:4px 16px 4px 0;font-size:10px;color:var(--muted)">
+          Contracts proposed
+        </div>
+        <div style="padding:4px 16px;font-size:12px;color:var(--fg)">
+          ${g.n_recommendations || 0}
+          ${hasAmber
+            ? `<span style="color:#fbbf24;margin-left:6px">
+                 (${g.n_counterproductive} amber — adds risk)
+               </span>`
+            : '<span style="color:var(--accent);margin-left:6px">all beneficial</span>'}
+        </div>
+        <div style="padding:4px 16px;font-size:12px;color:var(--fg)">
+          ${f.n_recommendations || 0}
+          <span style="color:var(--accent);margin-left:6px">all beneficial</span>
+          ${(f.candidates_removed || []).length > 0
+            ? `<span style="font-size:10px;color:var(--muted);display:block;margin-top:2px">
+                 removed: ${removedStr}
+                 (${f.n_iterations} iteration${f.n_iterations !== 1 ? 's' : ''})
+               </span>`
+            : ''}
+        </div>
+
+        <!-- Result VaR -->
+        <div style="padding:4px 16px 4px 0;font-size:10px;color:var(--muted)">
+          Fully hedged VaR
+        </div>
+        <div style="padding:4px 16px;font-size:16px;color:var(--accent);font-weight:500">
+          ${base_ccy} ${fmt(g.fully_hedged_var || baseline_var)}
+          <span style="font-size:11px;color:var(--muted);font-weight:normal;margin-left:6px">
+            ↓ ${(g.fully_hedged_reduction_pct || 0).toFixed(1)}%
+          </span>
+        </div>
+        <div style="padding:4px 16px;font-size:16px;color:var(--accent);font-weight:500">
+          ${base_ccy} ${fmt(f.fully_hedged_var || baseline_var)}
+          <span style="font-size:11px;color:var(--muted);font-weight:normal;margin-left:6px">
+            ↓ ${(f.fully_hedged_reduction_pct || 0).toFixed(1)}%
+          </span>
+        </div>
+      </div>
+    </div>`;
+
+  // ── Greedy table section ───────────────────────────────────────────────────
+  const greedyHTML = `
+    <div style="margin-bottom:28px">
+      <div style="font-family:var(--mono);font-size:11px;font-weight:500;
+                  color:var(--fg);margin-bottom:4px">
+        Greedy Sequence
+        <span style="font-weight:normal;color:var(--muted);margin-left:8px">
+          ranked by Component CFaR
+        </span>
+      </div>
+      <div style="font-family:var(--mono);font-size:10px;color:var(--muted);
+                  margin-bottom:10px;line-height:1.6">
+        All candidates applied in order. ${hasAmber
+          ? `Amber rows increase Portfolio VaR — do not execute these contracts.`
+          : `Every hedge in this sequence reduces Portfolio VaR.`}
+      </div>
+      ${buildTable(recommendations, true)}
+    </div>`;
+
+  // ── Filtered table section ─────────────────────────────────────────────────
+  const filteredHTML = filtered_recommendations && filtered_recommendations.length > 0
+    ? `
+    <div style="margin-bottom:20px">
+      <div style="font-family:var(--mono);font-size:11px;font-weight:500;
+                  color:var(--fg);margin-bottom:4px">
+        Filtered Sequence
+        <span style="font-weight:normal;color:var(--accent);margin-left:8px">
+          all hedges beneficial
+        </span>
+      </div>
+      <div style="font-family:var(--mono);font-size:10px;color:var(--muted);
+                  margin-bottom:10px;line-height:1.6">
+        Counterproductive candidates removed after ${f.n_iterations}
+        iteration${f.n_iterations !== 1 ? 's' : ''}
+        (${(f.candidates_removed || []).length} removed: ${removedStr}).
+        Re-ranked 1–${filtered_recommendations.length} within the clean list.
+      </div>
+      ${buildTable(filtered_recommendations, false)}
+    </div>`
+    : `
+    <div style="margin-bottom:20px;padding:12px 16px;
+                border:1px solid var(--border);border-radius:6px;
+                font-family:var(--mono);font-size:12px;color:var(--muted)">
+      Filtered sequence is empty — all candidates were counterproductive
+      in the context of the full greedy sequence. This is unusual and may
+      indicate that no subset of the proposed hedges produces a net
+      reduction in Portfolio VaR for this portfolio.
+    </div>`;
+
+  // ── Methodology note ───────────────────────────────────────────────────────
+  // Plain-English caveat on non-optimality, shown between the tables and the
+  // disclaimer so a reader can understand the algorithm's limitations without
+  // needing to read the codebase.
+  const methodologyHTML = `
+    <div style="margin:16px 0;padding:12px 16px;
+                border-left:3px solid rgba(255,255,255,0.12);
+                font-family:var(--mono);font-size:11px;color:var(--muted);
+                line-height:1.7">
+      <strong style="color:var(--fg)">About these two sequences:</strong>
+      The greedy sequence applies all candidates in Component CFaR rank order
+      regardless of outcome. The filtered sequence removes candidates that
+      increase Portfolio VaR and re-runs until every remaining hedge is
+      beneficial. Neither is guaranteed to be globally optimal — a candidate
+      that looks counterproductive in the greedy context may enable larger
+      reductions from subsequent hedges. True global optimisation (evaluating
+      all possible subsets) is the planned next upgrade.
+    </div>`;
+
+  // ── Errors ─────────────────────────────────────────────────────────────────
   const errHTML = errors?.length
-    ? `<div class="fetch-errors" style="margin-top:12px">
+    ? `<div style="margin-top:12px;font-family:var(--mono);font-size:11px;color:#fbbf24">
          ⚠ Could not fetch data for: ${errors.map(e => e.currency).join(', ')} —
          these currencies are excluded from recommendations.
        </div>`
     : '';
 
-  // ── Disclaimer ────────────────────────────────────────────────────────────
-  // Mandatory: recommendations are illustrative, not executable.
-  // Bullets kept minimal and factual — removed generic "consult your bank"
-  // and "verify the exposure exists" bullets which are self-evident to any
-  // practicing treasurer. What remains are the three PoC-specific technical
-  // simplifications that a treasurer would NOT know about unless told:
-  //   1. Forward rate ≈ spot rate (interest rate parity not modelled)
-  //   2. Settlement dates are bucket midpoint T, not exposure-weighted average T
-  //   3. Cash positions are excluded from recommendations by design
+  // ── PoC simplifications disclaimer ────────────────────────────────────────
   const disclaimerHTML = `
     <div style="margin-top:20px;padding:12px 16px;
                 border:1px solid rgba(255,255,255,0.08);border-radius:6px;
@@ -3228,35 +3323,24 @@ function renderHedgeRecommendations(data) {
                  line-height:1.7;margin:0;padding-left:16px">
         <li><strong style="color:var(--fg)">Forward rate ≈ spot rate.</strong>
             Real forward rates include an interest rate differential (covered interest
-            rate parity: F = S × (1 + r_base × T) / (1 + r_foreign × T)). The gap is
-            small at short tenors on stable pairs but material for long-dated or
-            high-rate-differential currencies. Re-quote with your bank for the exact
-            forward rate before executing.</li>
+            rate parity: F = S × (1 + r_base × T) / (1 + r_foreign × T)). Re-quote
+            with your bank for exact rates before executing.</li>
         <li><strong style="color:var(--fg)">Settlement dates use bucket midpoint T.</strong>
-            Each proposed forward is dated to the midpoint of its bucket (e.g. 42 trading
-            days for Bucket 2, 95 days for Bucket 3) — the same horizon the engine uses
-            for all bucket-level attribution. This is a deliberate simplification: the
-            theoretically optimal date would be the exposure-weighted average of the exact
-            settlement dates within the bucket, but the difference is small and the bucket
-            midpoint keeps the recommendation interpretable. When executing with your bank,
-            use the actual settlement date of your underlying exposure to minimise the
-            residual T-mismatch risk that this engine already captures and reports.</li>
+            Each proposed forward is dated to its bucket's midpoint (e.g. 42 trading
+            days for Bucket 2). Use the underlying exposure's exact settlement date
+            when executing to minimise T-mismatch residual risk.</li>
         <li><strong style="color:var(--fg)">Cash positions excluded.</strong>
-            No forward contracts are proposed for cash holdings — cash is a liquid asset
-            you already hold and does not need a forward to hedge it. Its natural offset
-            against forward obligations is already captured in the Portfolio VaR figures.</li>
+            No forward contracts are proposed for cash — it is a liquid asset you already
+            hold and its natural offset is already captured in Portfolio VaR above.</li>
       </ul>
     </div>`;
 
-  // ── Assemble and inject ───────────────────────────────────────────────────
+  // ── Assemble and inject ────────────────────────────────────────────────────
   card.innerHTML = `
-    ${summaryHTML}
-    <div class="hrec-table-wrap">
-      <table class="hrec-table">
-        <thead>${headerRow}</thead>
-        <tbody>${bodyRows}</tbody>
-      </table>
-    </div>
+    ${comparisonHTML}
+    ${greedyHTML}
+    ${methodologyHTML}
+    ${filteredHTML}
     ${errHTML}
     ${disclaimerHTML}`;
 

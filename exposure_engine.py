@@ -2633,6 +2633,273 @@ def _identify_hedge_candidates(
     return candidates
 
 
+def _run_cumulative_hedge_sequence(
+    candidates:     list[dict],
+    cash_positions: list[dict],
+    exposures:      list[dict],
+    base_ccy:       str,
+    market_data:    dict,
+    confidence:     float,
+    baseline_var:   float,
+    cfar_by_ccy:    dict,
+) -> tuple:
+    """
+    Applies an ordered list of hedge candidates cumulatively to the exposure
+    list, re-running the full consolidated VaR covariance calculation after
+    each one.
+
+    This is the shared inner loop used by both the greedy pass and the
+    iterative filtered pass in recommend_hedges. Extracting it here ensures
+    both passes use identical mathematics and avoids code duplication.
+
+    The 'rank' field in each returned recommendation is 1-based within THIS
+    specific candidate list, not the absolute rank from the original greedy
+    ordering. This matters for the filtered sequence: if candidates 2 and 4
+    were removed from a 6-candidate list, the filtered sequence has 4 candidates
+    ranked 1-4 (not 1-3-5-6), which is what a treasurer reading the table expects.
+
+    Args:
+        candidates:    Ordered hedge candidates to apply. Each must contain:
+                       currency, bucket_num, bucket_label, bucket_midpoint_t,
+                       net_notional_fcy, net_notional_base, hedge_direction,
+                       hedge_amount_fcy, hedge_settlement_date, spot_rate.
+        cash_positions: Cash position list. Passed through to
+                        calculate_consolidated_portfolio_var unchanged.
+        exposures:     Original forward exposure list. A working copy is made
+                       internally so the caller's list is never mutated.
+        base_ccy:      Company home currency (e.g. 'SGD').
+        market_data:   Pre-fetched market data from fetch_market_data_batch.
+                       Reused across all iterations — no network calls here.
+        confidence:    VaR confidence level (e.g. 0.95 for 95 percent).
+        baseline_var:  Portfolio VaR before any hedges, used for cumulative
+                       reduction calculations in each recommendation row.
+        cfar_by_ccy:   Baseline Component CFaR dict for display context, typically
+                       cumulative_vars['all']['currencies']. Used only for the
+                       component_cfar_baseline display field — not for ranking.
+
+    Returns:
+        (recommendations, fully_hedged_var) where:
+            recommendations:  List of recommendation dicts in candidates order.
+                              Same structure as documented in recommend_hedges.
+            fully_hedged_var: Portfolio VaR after all candidates are applied.
+                              Equals baseline_var if candidates is empty.
+    """
+    if not candidates:
+        return [], baseline_var
+
+    running_exposures = list(exposures)   # copy — never mutate caller's list
+    running_var       = baseline_var
+    recommendations   = []
+
+    for rank_idx, candidate in enumerate(candidates):
+        ccy = candidate['currency']
+
+        # Build the hedge as a standard forward exposure entry.
+        # '_is_hedge' is metadata only — the VaR engine never reads it
+        # (see _build_individual_positions_list which only uses currency,
+        # amount, settlement_date, direction). Safe to include for future tooling.
+        hedge_entry = {
+            'currency':        ccy,
+            'amount':          candidate['hedge_amount_fcy'],
+            'settlement_date': candidate['hedge_settlement_date'],
+            'direction':       candidate['hedge_direction'],
+            '_is_hedge':       True,
+        }
+        running_exposures.append(hedge_entry)
+
+        # Re-run consolidated VaR with this hedge appended.
+        # Reuses pre-fetched market_data — no network call.
+        new_result = calculate_consolidated_portfolio_var(
+            cash_positions = cash_positions,
+            exposures      = running_exposures,
+            base_ccy       = base_ccy,
+            market_data    = market_data,
+            confidence     = confidence,
+        )
+        new_var = new_result['total_var']
+
+        # Marginal: this hedge's impact given all prior hedges in this sequence
+        marginal_abs = running_var - new_var
+        marginal_pct = (marginal_abs / running_var * 100) if running_var > 1e-9 else 0.0
+
+        # Cumulative: total reduction from the original unhedged baseline
+        cumulative_abs = baseline_var - new_var
+        cumulative_pct = (cumulative_abs / baseline_var * 100) if baseline_var > 1e-9 else 0.0
+
+        recommendations.append({
+            'rank':                     rank_idx + 1,
+            'currency':                 ccy,
+            'bucket_num':               candidate['bucket_num'],
+            'bucket_label':             candidate['bucket_label'],
+            'bucket_midpoint_t':        candidate['bucket_midpoint_t'],
+            'net_notional_fcy':         candidate['net_notional_fcy'],
+            'net_notional_base':        candidate['net_notional_base'],
+            # component_cfar_baseline: the currency's Component CFaR in the
+            # ORIGINAL (unhedged) portfolio — used for display context so the
+            # user sees why this candidate was ranked where it was.
+            'component_cfar_baseline':  round(float(
+                cfar_by_ccy.get(ccy, {}).get('component_var', 0.0)
+            ), 2),
+            'hedge_direction':          candidate['hedge_direction'],
+            'hedge_amount_fcy':         candidate['hedge_amount_fcy'],
+            'hedge_settlement_date':    candidate['hedge_settlement_date'],
+            'hedge_settlement_t':       candidate['bucket_midpoint_t'],
+            'spot_rate':                candidate['spot_rate'],
+            'portfolio_var_before':     round(running_var, 2),
+            'portfolio_var_after':      round(new_var,     2),
+            'marginal_reduction_abs':   round(marginal_abs,   2),
+            'marginal_reduction_pct':   round(marginal_pct,   1),
+            'cumulative_reduction_abs': round(cumulative_abs, 2),
+            'cumulative_reduction_pct': round(cumulative_pct, 1),
+        })
+
+        running_var = new_var
+
+    return recommendations, running_var
+
+
+def _run_filtered_hedge_pass(
+    candidates:     list[dict],
+    cash_positions: list[dict],
+    exposures:      list[dict],
+    base_ccy:       str,
+    market_data:    dict,
+    confidence:     float,
+    baseline_var:   float,
+    cfar_by_ccy:    dict,
+) -> tuple:
+    """
+    Iteratively removes counterproductive hedge candidates and re-runs the
+    cumulative sequence until every remaining hedge reduces Portfolio VaR,
+    or the candidate list is empty.
+
+    A candidate is counterproductive if its marginal_reduction_abs < 0 in the
+    cumulative sequence — i.e. applying it increases rather than decreases
+    Portfolio VaR. This happens when earlier hedges have restructured the
+    portfolio covariance enough that a candidate which looked like a risk-reducer
+    at ranking time is now, in the context of all prior hedges, providing a small
+    natural diversification benefit that this forward contract would remove.
+
+    === WHY ITERATE RATHER THAN FILTER ONCE? ===
+
+    Removing one counterproductive candidate can change whether other candidates
+    are counterproductive in the re-run sequence, because each candidate's
+    marginal impact depends on the covariance structure of all candidates applied
+    before it. A single removal pass is therefore not guaranteed to produce a
+    clean sequence. Iterating until no counterproductive candidates remain is the
+    only rigorous way to ensure the returned sequence is fully clean.
+
+    === TERMINATION PROOF ===
+
+    Each iteration removes at least one candidate from the working list.
+    Starting with N candidates, the process terminates in at most N iterations.
+    max_iterations is set to len(candidates) for this reason — it is a
+    mathematically principled bound, not an arbitrary safety limit.
+
+    === IMPORTANT LIMITATION ===
+
+    The filtered sequence is NOT guaranteed to be globally optimal. Removing a
+    counterproductive candidate may cause the remaining sequence to produce less
+    total reduction than the greedy sequence, because that candidate may have
+    restructured the covariance matrix in a way that enabled larger reductions
+    from subsequent hedges. True global optimisation requires evaluating all
+    2^N candidate subsets (Option 3, planned). This function is Option 2: a
+    useful, honest improvement over the raw greedy output that guarantees every
+    shown hedge is beneficial in isolation, but makes no claim of global optimality.
+
+    Args:
+        candidates:    Full ranked candidate list from the greedy step,
+                       sorted by Component CFaR descending. The filtered pass
+                       preserves this ordering for all remaining candidates.
+        (remaining args same as _run_cumulative_hedge_sequence)
+
+    Returns:
+        (filtered_recs, filtered_fully_hedged_var, n_iterations, removed) where:
+            filtered_recs:             Recommendation list for the clean sequence.
+                                       All rows have marginal_reduction_abs >= 0.
+            filtered_fully_hedged_var: Portfolio VaR after all filtered hedges.
+            n_iterations:              Number of filtering passes performed.
+                                       0 means the greedy sequence was already clean.
+            removed:                   Dicts identifying removed candidates, in the
+                                       order they were removed:
+                                       [{'currency': ..., 'bucket_num': ...,
+                                         'bucket_label': ...}]
+    """
+    current_candidates = list(candidates)   # copy — never mutate input
+    all_removed        = []
+    max_iterations     = len(candidates)    # provably sufficient: at most N passes
+    n_iterations       = 0
+
+    for _ in range(max_iterations):
+        if not current_candidates:
+            # All candidates removed — no beneficial hedges remain
+            return [], baseline_var, n_iterations, all_removed
+
+        # Run full cumulative sequence with the current candidate list
+        recs, final_var = _run_cumulative_hedge_sequence(
+            candidates     = current_candidates,
+            cash_positions = cash_positions,
+            exposures      = exposures,
+            base_ccy       = base_ccy,
+            market_data    = market_data,
+            confidence     = confidence,
+            baseline_var   = baseline_var,
+            cfar_by_ccy    = cfar_by_ccy,
+        )
+
+        # Find counterproductive candidates: any hedge that increases VaR
+        # (marginal_reduction_abs < 0) in the context of all prior hedges.
+        # Using exact < 0 threshold for consistency with the amber display
+        # threshold in the frontend — if a hedge shows amber in the greedy table,
+        # it is also removed here.
+        bad_keys = {
+            (r['currency'], r['bucket_num'])
+            for r in recs
+            if r['marginal_reduction_abs'] < 0
+        }
+
+        if not bad_keys:
+            # Sequence is clean — every hedge reduces VaR — return immediately
+            return recs, final_var, n_iterations, all_removed
+
+        # Record removed candidates (in ranked order, matching current_candidates)
+        newly_removed = [
+            {
+                'currency':     c['currency'],
+                'bucket_num':   c['bucket_num'],
+                'bucket_label': c['bucket_label'],
+            }
+            for c in current_candidates
+            if (c['currency'], c['bucket_num']) in bad_keys
+        ]
+        all_removed.extend(newly_removed)
+
+        # Remove counterproductive candidates, preserving order of the rest
+        current_candidates = [
+            c for c in current_candidates
+            if (c['currency'], c['bucket_num']) not in bad_keys
+        ]
+        n_iterations += 1
+
+    # Defensive fallback: max iterations exhausted (should never occur given the
+    # termination proof above, but included as a safety net). Run one final pass
+    # on whatever candidates remain.
+    if current_candidates:
+        recs, final_var = _run_cumulative_hedge_sequence(
+            candidates     = current_candidates,
+            cash_positions = cash_positions,
+            exposures      = exposures,
+            base_ccy       = base_ccy,
+            market_data    = market_data,
+            confidence     = confidence,
+            baseline_var   = baseline_var,
+            cfar_by_ccy    = cfar_by_ccy,
+        )
+        return recs, final_var, n_iterations, all_removed
+
+    return [], baseline_var, n_iterations, all_removed
+
+
 def recommend_hedges(
     cash_positions: list[dict],
     exposures:      list[dict],
@@ -2812,12 +3079,27 @@ def recommend_hedges(
 
     # Early exit: no hedgeable forward exposures found
     if not candidates:
+        empty_comparison = {
+            'greedy':   {
+                'n_recommendations': 0, 'n_counterproductive': 0,
+                'fully_hedged_var': round(baseline_var, 2),
+                'fully_hedged_reduction_abs': 0.0, 'fully_hedged_reduction_pct': 0.0,
+            },
+            'filtered': {
+                'n_recommendations': 0, 'n_iterations': 0,
+                'fully_hedged_var': round(baseline_var, 2),
+                'fully_hedged_reduction_abs': 0.0, 'fully_hedged_reduction_pct': 0.0,
+                'candidates_removed': [],
+            },
+        }
         return {
             'base_ccy':                   base_ccy,
             'baseline_var':               round(baseline_var, 2),
             'recommendations':            [],
             'fully_hedged_var':           round(baseline_var, 2),
             'fully_hedged_reduction_pct': 0.0,
+            'filtered_recommendations':   [],
+            'comparison':                 empty_comparison,
             'errors':                     fetch_errors,
         }
 
@@ -2834,114 +3116,133 @@ def recommend_hedges(
     # consecutively (before moving to USD), ordered within MYR by notional.
     # This is intentional: "fix your biggest currency risk driver first, then
     # move to the next" is more natural than interleaving buckets across CCYs.
+    #
+    # This ranking also drives the Risk Dashboard Component CFaR bar order —
+    # the two sections use the same signal so they visually reinforce each other.
     # -------------------------------------------------------------------------
     def _rank_key(candidate: dict) -> tuple:
         ccy      = candidate['currency']
         cfar_mag = abs(cfar_by_ccy.get(ccy, {}).get('component_var', 0.0))
         notl_mag = abs(candidate['net_notional_base'])
-        # Negative values → sort descending (Python sorts ascending by default)
         return (-cfar_mag, -notl_mag)
 
     candidates.sort(key=_rank_key)
 
     # -------------------------------------------------------------------------
-    # Step 6: Cumulatively apply hedges, re-running Consolidated VaR each time.
+    # Step 6: Greedy cumulative pass — apply all ranked candidates in order.
     #
-    # running_exposures starts as a COPY of the original forward list.
-    # Each iteration appends one hedge forward and re-runs the full covariance
-    # calculation. The result captures exactly how much risk each additional
-    # hedge removes, given all previously-applied hedges already in place.
+    # Calls _run_cumulative_hedge_sequence, which applies each hedge forward to
+    # the running exposure list and re-runs calculate_consolidated_portfolio_var
+    # after each one. The result is exact (full covariance matrix every time),
+    # not approximated.
     #
-    # Each hedge forward entry is a standard exposure dict:
-    #     currency, amount, settlement_date, direction
-    # The '_is_hedge' flag is metadata for future tooling (e.g. UI distinction
-    # between "original exposure" and "proposed hedge") — the VaR engine never
-    # reads it (see _build_individual_positions_list — it only uses the four
-    # fields above). It is safe to include in the list without affecting math.
+    # The greedy output may contain counterproductive rows (marginal_reduction_abs
+    # < 0) where a candidate increases Portfolio VaR due to changed covariance
+    # structure. These are flagged amber in the UI but kept in the greedy output
+    # because they are honest, informative data — the user can see the full picture.
     # -------------------------------------------------------------------------
-    print(f"  recommend_hedges [4/4] evaluating {len(candidates)} candidate hedge(s) cumulatively…")
-    running_exposures = list(exposures)   # copy — never modify caller's list
-    running_var       = baseline_var
-    recommendations   = []
+    print(f"  recommend_hedges [4/5] greedy pass — evaluating {len(candidates)} candidate(s)…")
+    greedy_recs, greedy_fully_hedged_var = _run_cumulative_hedge_sequence(
+        candidates     = candidates,
+        cash_positions = cash_positions,
+        exposures      = exposures,
+        base_ccy       = base_ccy,
+        market_data    = market_data,
+        confidence     = confidence,
+        baseline_var   = baseline_var,
+        cfar_by_ccy    = cfar_by_ccy,
+    )
 
-    for rank_idx, candidate in enumerate(candidates):
-        ccy = candidate['currency']
-
-        # Build the hedge as a standard forward exposure entry
-        hedge_entry = {
-            'currency':        ccy,
-            'amount':          candidate['hedge_amount_fcy'],
-            'settlement_date': candidate['hedge_settlement_date'],
-            'direction':       candidate['hedge_direction'],
-            '_is_hedge':       True,   # metadata only — not read by VaR math
-        }
-        running_exposures.append(hedge_entry)
-
-        # Re-run consolidated VaR with this hedge in the exposure list.
-        # Uses the same market_data already fetched — no new network call.
-        new_result = calculate_consolidated_portfolio_var(
-            cash_positions = cash_positions,
-            exposures      = running_exposures,
-            base_ccy       = base_ccy,
-            market_data    = market_data,
-            confidence     = confidence,
-        )
-        new_var = new_result['total_var']
-
-        # Marginal reduction: THIS hedge's own impact on top of prior hedges.
-        # running_var holds the VaR from the PREVIOUS iteration (or baseline).
-        marginal_abs = running_var - new_var
-        marginal_pct = (marginal_abs / running_var * 100) if running_var > 1e-9 else 0.0
-
-        # Cumulative reduction: total impact from the original baseline.
-        cumulative_abs = baseline_var - new_var
-        cumulative_pct = (cumulative_abs / baseline_var * 100) if baseline_var > 1e-9 else 0.0
-
-        recommendations.append({
-            'rank':                     rank_idx + 1,
-            'currency':                 ccy,
-            'bucket_num':               candidate['bucket_num'],
-            'bucket_label':             candidate['bucket_label'],
-            'bucket_midpoint_t':        candidate['bucket_midpoint_t'],
-            'net_notional_fcy':         candidate['net_notional_fcy'],
-            'net_notional_base':        candidate['net_notional_base'],
-            # component_cfar_baseline: this currency's Component CFaR in the
-            # ORIGINAL (unhedged) portfolio. Used for display context — shows
-            # the user WHY this was ranked where it was.
-            'component_cfar_baseline':  round(float(
-                cfar_by_ccy.get(ccy, {}).get('component_var', 0.0)
-            ), 2),
-            'hedge_direction':          candidate['hedge_direction'],
-            'hedge_amount_fcy':         candidate['hedge_amount_fcy'],
-            'hedge_settlement_date':    candidate['hedge_settlement_date'],
-            'hedge_settlement_t':       candidate['bucket_midpoint_t'],
-            'spot_rate':                candidate['spot_rate'],
-            'portfolio_var_before':     round(running_var, 2),
-            'portfolio_var_after':      round(new_var,     2),
-            'marginal_reduction_abs':   round(marginal_abs,   2),
-            'marginal_reduction_pct':   round(marginal_pct,   1),
-            'cumulative_reduction_abs': round(cumulative_abs, 2),
-            'cumulative_reduction_pct': round(cumulative_pct, 1),
-        })
-
-        # Advance running VaR to the new (post-hedge) level for next iteration
-        running_var = new_var
-
-    # Final state: fully hedged Portfolio VaR after ALL candidates applied
-    fully_hedged_var = running_var
-    fully_hedged_pct = (
-        (baseline_var - fully_hedged_var) / baseline_var * 100
+    greedy_n_counterproductive = sum(
+        1 for r in greedy_recs if r['marginal_reduction_abs'] < 0
+    )
+    greedy_fully_hedged_pct = (
+        (baseline_var - greedy_fully_hedged_var) / baseline_var * 100
         if baseline_var > 1e-9 else 0.0
     )
 
-    print(f"  recommend_hedges done — baseline {baseline_var:.2f} → "
-          f"fully hedged {fully_hedged_var:.2f} ({fully_hedged_pct:.1f}% reduction).")
+    # -------------------------------------------------------------------------
+    # Step 7: Filtered iterative pass — remove counterproductive candidates and
+    # re-run until the sequence is clean (all marginal reductions >= 0).
+    #
+    # Calls _run_filtered_hedge_pass, which iterates at most len(candidates) times
+    # (provably terminates — see that function's docstring for the proof).
+    #
+    # IMPORTANT: the filtered sequence is NOT guaranteed to produce better total
+    # reduction than the greedy sequence. Removing a counterproductive candidate
+    # can leave subsequent hedges in a different covariance environment, which
+    # may make them more or less effective. Both sequences are returned and shown
+    # to the user for comparison — the label "filtered" means "all remaining
+    # hedges are beneficial", not "globally optimal". True global optimisation
+    # (evaluating all 2^N subsets) is planned as Option 3.
+    # -------------------------------------------------------------------------
+    print(f"  recommend_hedges [5/5] filtered pass — removing counterproductive candidates…")
+    filtered_recs, filtered_fully_hedged_var, n_iterations, removed_candidates = (
+        _run_filtered_hedge_pass(
+            candidates     = candidates,
+            cash_positions = cash_positions,
+            exposures      = exposures,
+            base_ccy       = base_ccy,
+            market_data    = market_data,
+            confidence     = confidence,
+            baseline_var   = baseline_var,
+            cfar_by_ccy    = cfar_by_ccy,
+        )
+    )
+
+    filtered_fully_hedged_pct = (
+        (baseline_var - filtered_fully_hedged_var) / baseline_var * 100
+        if baseline_var > 1e-9 else 0.0
+    )
+
+    print(
+        f"  recommend_hedges done — "
+        f"greedy: {baseline_var:.2f} → {greedy_fully_hedged_var:.2f} "
+        f"({greedy_fully_hedged_pct:.1f}%, {greedy_n_counterproductive} amber) | "
+        f"filtered: {baseline_var:.2f} → {filtered_fully_hedged_var:.2f} "
+        f"({filtered_fully_hedged_pct:.1f}%, {n_iterations} iteration(s), "
+        f"{len(removed_candidates)} removed)"
+    )
 
     return {
+        # ── Core fields (unchanged from V3.8 — existing callers/tests unaffected) ──
         'base_ccy':                   base_ccy,
-        'baseline_var':               round(baseline_var,      2),
-        'recommendations':             recommendations,
-        'fully_hedged_var':            round(fully_hedged_var,  2),
-        'fully_hedged_reduction_pct':  round(fully_hedged_pct,  1),
+        'baseline_var':               round(baseline_var,             2),
+        # 'recommendations' is the full greedy sequence including any counterproductive
+        # rows. Kept unchanged for backward compatibility and displayed in the greedy
+        # table in the UI. Existing tests that read this key are unaffected.
+        'recommendations':             greedy_recs,
+        # 'fully_hedged_var' is the greedy sequence's final VaR (after ALL candidates
+        # including counterproductive ones). Kept as-is for backward compatibility.
+        'fully_hedged_var':            round(greedy_fully_hedged_var,  2),
+        'fully_hedged_reduction_pct':  round(greedy_fully_hedged_pct,  1),
         'errors':                      fetch_errors,
+
+        # ── New fields (V3.8 Option 2) ─────────────────────────────────────────────
+        # 'filtered_recommendations' is the clean sequence with all counterproductive
+        # candidates removed. Every row has marginal_reduction_abs >= 0.
+        # Re-ranked from 1 within the clean list (independent of greedy rank numbers).
+        'filtered_recommendations':    filtered_recs,
+
+        # 'comparison' is the side-by-side summary block for the UI's comparison panel
+        # and for automated tests to verify the two sequences' structure.
+        'comparison': {
+            'greedy': {
+                'n_recommendations':          len(greedy_recs),
+                'n_counterproductive':         greedy_n_counterproductive,
+                'fully_hedged_var':            round(greedy_fully_hedged_var,  2),
+                'fully_hedged_reduction_abs':  round(baseline_var - greedy_fully_hedged_var, 2),
+                'fully_hedged_reduction_pct':  round(greedy_fully_hedged_pct,  1),
+            },
+            'filtered': {
+                'n_recommendations':          len(filtered_recs),
+                'n_iterations':               n_iterations,
+                'fully_hedged_var':            round(filtered_fully_hedged_var, 2),
+                'fully_hedged_reduction_abs':  round(baseline_var - filtered_fully_hedged_var, 2),
+                'fully_hedged_reduction_pct':  round(filtered_fully_hedged_pct, 1),
+                # candidates_removed: ordered list of removed candidates, in removal order.
+                # Each entry: {'currency': ..., 'bucket_num': ..., 'bucket_label': ...}
+                'candidates_removed':          removed_candidates,
+            },
+        },
     }

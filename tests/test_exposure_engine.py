@@ -673,3 +673,265 @@ class TestRecommendHedges:
         assert result["recommendations"] == []
         assert result["fully_hedged_var"] == result["baseline_var"]
         assert result["fully_hedged_reduction_pct"] == 0.0
+
+
+# =============================================================================
+# recommend_hedges — filtered pass (V3.8 Option 2)
+# =============================================================================
+#
+# Tests for the iterative filtered pass added in Option 2. These tests are
+# deliberately separate from TestRecommendHedges above so it is immediately
+# clear which behaviour changed and which was pre-existing.
+#
+# The core mathematical guarantee of the filtered pass is that every returned
+# row has marginal_reduction_abs >= 0. The tests below verify this guarantee
+# plus the structural correctness of the comparison block and backward
+# compatibility of all pre-existing response keys.
+
+class TestRecommendHedgesFilteredPass:
+    """
+    Tests for the filtered_recommendations and comparison keys introduced
+    in V3.8 Option 2. All existing keys (recommendations, fully_hedged_var,
+    baseline_var, etc.) must continue to pass their original tests unchanged,
+    since backward compatibility is a hard requirement of this change.
+    """
+
+    def test_new_keys_present_in_response(self, mock_market_fetch, fixed_today):
+        """
+        filtered_recommendations and comparison must exist in every response,
+        including normal runs with forward exposures. A future developer
+        changing the response structure must not silently drop these keys.
+        """
+        cash_positions, exposures = _sample_portfolio()
+        result = recommend_hedges(
+            cash_positions=cash_positions,
+            exposures=exposures,
+            base_ccy="SGD",
+            confidence=0.95,
+            period="1y",
+        )
+        assert "filtered_recommendations" in result
+        assert "comparison" in result
+
+    def test_new_keys_present_in_early_exit_response(self, mock_market_fetch, fixed_today):
+        """
+        The early exit path (no forward exposures — cash only) must also
+        include the new keys. A future developer adding new early exit
+        paths must include these keys in every return statement.
+        """
+        result = recommend_hedges(
+            cash_positions=[{"currency": "USD", "balance": 300_000.0}],
+            exposures=[],
+            base_ccy="SGD",
+            confidence=0.95,
+            period="1y",
+        )
+        assert "filtered_recommendations" in result
+        assert "comparison" in result
+        assert result["filtered_recommendations"] == []
+
+    def test_filtered_recommendations_all_marginals_nonnegative(
+        self, mock_market_fetch, fixed_today
+    ):
+        """
+        The core guarantee of the filtered pass: every row in
+        filtered_recommendations must have a non-negative marginal reduction,
+        meaning each hedge reduces Portfolio VaR (or at worst leaves it
+        unchanged within floating-point tolerance). This is the single most
+        important property the filtered pass is designed to guarantee.
+
+        Tolerance of 0.01 SGD accounts for rounding of marginal_reduction_abs
+        to 2 decimal places in _run_cumulative_hedge_sequence. A genuine
+        counterproductive hedge would have a value like -19,000.00 (orders
+        of magnitude larger), not -0.01.
+        """
+        cash_positions, exposures = _sample_portfolio()
+        result = recommend_hedges(
+            cash_positions=cash_positions,
+            exposures=exposures,
+            base_ccy="SGD",
+            confidence=0.95,
+            period="1y",
+        )
+        for rec in result["filtered_recommendations"]:
+            assert rec["marginal_reduction_abs"] >= -0.01, (
+                f"Filtered recommendation for {rec['currency']} B{rec['bucket_num']} "
+                f"has negative marginal reduction: {rec['marginal_reduction_abs']}"
+            )
+
+    def test_filtered_is_subset_of_greedy_by_currency_bucket(
+        self, mock_market_fetch, fixed_today
+    ):
+        """
+        Every (currency, bucket_num) pair in filtered_recommendations must
+        also appear somewhere in recommendations (the greedy sequence).
+        The filtered pass can only remove candidates — it cannot introduce
+        new ones or change the candidate pool. Any (currency, bucket) in
+        the filtered table that does not appear in the greedy table would
+        indicate a logic error in _run_filtered_hedge_pass.
+        """
+        cash_positions, exposures = _sample_portfolio()
+        result = recommend_hedges(
+            cash_positions=cash_positions,
+            exposures=exposures,
+            base_ccy="SGD",
+            confidence=0.95,
+            period="1y",
+        )
+        greedy_keys   = {
+            (r["currency"], r["bucket_num"]) for r in result["recommendations"]
+        }
+        filtered_keys = {
+            (r["currency"], r["bucket_num"]) for r in result["filtered_recommendations"]
+        }
+        assert filtered_keys.issubset(greedy_keys), (
+            f"Filtered candidates not a subset of greedy: "
+            f"extra keys {filtered_keys - greedy_keys}"
+        )
+
+    def test_comparison_block_has_all_required_keys(self, mock_market_fetch, fixed_today):
+        """
+        The comparison block must contain exactly the keys both the frontend
+        renderHedgeRecommendations function and the engine_runner verification
+        expect. A future developer changing the comparison structure must
+        update this test to match.
+        """
+        cash_positions, exposures = _sample_portfolio()
+        result = recommend_hedges(
+            cash_positions=cash_positions,
+            exposures=exposures,
+            base_ccy="SGD",
+            confidence=0.95,
+            period="1y",
+        )
+        comp = result["comparison"]
+
+        assert "greedy"   in comp
+        assert "filtered" in comp
+
+        for key in (
+            "n_recommendations",
+            "n_counterproductive",
+            "fully_hedged_var",
+            "fully_hedged_reduction_abs",
+            "fully_hedged_reduction_pct",
+        ):
+            assert key in comp["greedy"], (
+                f"Missing key '{key}' in comparison['greedy']"
+            )
+
+        for key in (
+            "n_recommendations",
+            "n_iterations",
+            "fully_hedged_var",
+            "fully_hedged_reduction_abs",
+            "fully_hedged_reduction_pct",
+            "candidates_removed",
+        ):
+            assert key in comp["filtered"], (
+                f"Missing key '{key}' in comparison['filtered']"
+            )
+
+    def test_comparison_counts_are_internally_consistent(
+        self, mock_market_fetch, fixed_today
+    ):
+        """
+        The comparison block's counts must be arithmetically consistent
+        with the actual recommendation lists:
+          - greedy n_recommendations == len(recommendations)
+          - filtered n_recommendations == len(filtered_recommendations)
+          - filtered n_recommendations == greedy n_recommendations
+            minus the number of removed candidates
+        """
+        cash_positions, exposures = _sample_portfolio()
+        result = recommend_hedges(
+            cash_positions=cash_positions,
+            exposures=exposures,
+            base_ccy="SGD",
+            confidence=0.95,
+            period="1y",
+        )
+        comp = result["comparison"]
+
+        assert comp["greedy"]["n_recommendations"] == len(result["recommendations"])
+        assert comp["filtered"]["n_recommendations"] == len(
+            result["filtered_recommendations"]
+        )
+        assert (
+            comp["filtered"]["n_recommendations"]
+            == comp["greedy"]["n_recommendations"]
+               - len(comp["filtered"]["candidates_removed"])
+        )
+
+    def test_filtered_fully_hedged_var_nonnegative(self, mock_market_fetch, fixed_today):
+        """
+        The filtered sequence's final Portfolio VaR must always be >= 0.
+        VaR is by construction non-negative (floored at zero in the engine),
+        so a negative filtered_fully_hedged_var would indicate a serious
+        engine bug.
+        """
+        cash_positions, exposures = _sample_portfolio()
+        result = recommend_hedges(
+            cash_positions=cash_positions,
+            exposures=exposures,
+            base_ccy="SGD",
+            confidence=0.95,
+            period="1y",
+        )
+        assert result["comparison"]["filtered"]["fully_hedged_var"] >= 0.0
+
+    def test_both_sequences_start_from_same_baseline(self, mock_market_fetch, fixed_today):
+        """
+        Both the greedy and filtered sequences start from the same unhedged
+        portfolio, so the first row's portfolio_var_before in each sequence
+        must equal the top-level baseline_var. A discrepancy here would mean
+        one of the sequences is using a different starting portfolio, which
+        would make their comparison meaningless.
+        """
+        cash_positions, exposures = _sample_portfolio()
+        result = recommend_hedges(
+            cash_positions=cash_positions,
+            exposures=exposures,
+            base_ccy="SGD",
+            confidence=0.95,
+            period="1y",
+        )
+        baseline = result["baseline_var"]
+
+        if result["recommendations"]:
+            assert result["recommendations"][0]["portfolio_var_before"] == pytest.approx(
+                baseline, rel=1e-6
+            )
+        if result["filtered_recommendations"]:
+            assert result["filtered_recommendations"][0][
+                "portfolio_var_before"
+            ] == pytest.approx(baseline, rel=1e-6)
+
+    @pytest.mark.parametrize("confidence", ALL_CONFIDENCE_LEVELS)
+    def test_filtered_pass_runs_at_every_confidence_level(
+        self, mock_market_fetch, fixed_today, confidence
+    ):
+        """
+        The filtered pass must run without raising at every confidence level
+        the application offers. If the engine ever raises at a non-default
+        confidence level, this test will catch it immediately without
+        requiring a manual browser test.
+        """
+        cash_positions, exposures = _sample_portfolio()
+        result = recommend_hedges(
+            cash_positions=cash_positions,
+            exposures=exposures,
+            base_ccy="SGD",
+            confidence=confidence,
+            period="1y",
+        )
+        assert "filtered_recommendations" in result
+        assert "comparison" in result
+        # The filtered sequence must still be a subset of greedy at any confidence
+        greedy_keys   = {
+            (r["currency"], r["bucket_num"]) for r in result["recommendations"]
+        }
+        filtered_keys = {
+            (r["currency"], r["bucket_num"]) for r in result["filtered_recommendations"]
+        }
+        assert filtered_keys.issubset(greedy_keys)
