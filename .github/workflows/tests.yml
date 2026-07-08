@@ -1,0 +1,99 @@
+# .github/workflows/tests.yml
+#
+# This file is what actually turns tests/ from "a folder of tests a
+# developer can run by hand" into a real, automated Continuous Integration
+# (CI) pipeline. GitHub Actions reads this file and automatically runs the
+# steps below on GitHub's own servers, with no setup needed beyond this
+# file being present in the repository.
+#
+# WHEN THIS RUNS
+# ================
+#
+# See the "on" section below. In plain words: every time anyone pushes a
+# commit to any branch, and every time a pull request is opened or
+# updated, GitHub automatically checks out the code at that exact commit,
+# installs its dependencies, and runs the full pytest suite. The result
+# (pass or fail) appears directly on the commit and on the pull request
+# page as a green check or a red cross, without anyone needing to run
+# anything on their own computer.
+#
+# WHAT THIS DOES NOT DO ON ITS OWN
+# ===================================
+#
+# This file alone does not stop anyone from merging a pull request even if
+# this check fails. GitHub still shows the failure clearly, but the merge
+# button stays clickable unless a separate, one time setting is turned on
+# in this repository's own settings (Settings, Branches, Add branch
+# protection rule, then tick "Require status checks to pass before
+# merging" and select this workflow's job). See this repository's README,
+# section "Testing and Continuous Integration", for the full explanation
+# and exact click by click steps.
+#
+# WHY engine_runner.py IS NOT RUN HERE
+# =======================================
+#
+# engine_runner.py is a developer facing tool that fetches real, live
+# market data from Yahoo Finance and is meant to be read by a human
+# checking today's actual numbers. Running it automatically here would
+# make this pipeline depend on an external network call succeeding and
+# on market data that changes daily, exactly the two properties an
+# automated pass or fail check must never depend on. The tests folder
+# this workflow runs instead uses entirely fixed, made up market data for
+# precisely this reason. See tests/conftest.py's own module docstring for
+# the full explanation.
+
+name: Run automated test suite
+
+on:
+  push:
+    branches:
+      - "**"          # every branch, so problems are caught the moment they are pushed
+  pull_request:
+    branches:
+      - main          # every pull request targeting main
+
+jobs:
+  test:
+    name: pytest
+    runs-on: ubuntu-latest
+
+    steps:
+      # Step 1: check out the exact commit that triggered this run.
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      # Step 2: install the same Python version this project is written for.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Step 3: install both the production dependencies (requirements.txt)
+      # and the extra test only dependencies (requirements-dev.txt). Both
+      # are needed, since the test suite imports the actual engine files,
+      # which in turn import numpy, pandas, scipy, and yfinance.
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      # Step 4: run the full test suite. The -v flag prints one line per
+      # test rather than just a summary, which makes a failure's exact
+      # location immediately obvious in the GitHub Actions log without
+      # needing to reproduce it locally first. Invoked as "python3 -m
+      # pytest" rather than the bare "pytest" command for the same reason
+      # documented in this repository's README (Testing and Continuous
+      # Integration section): it guarantees the same Python interpreter
+      # just set up above actually runs the tests, rather than trusting a
+      # separately resolved pytest executable.
+      - name: Run pytest
+        run: python3 -m pytest tests/ -v
+
+      # Step 5: also produce a coverage report, showing what percentage of
+      # each engine file's own lines were actually exercised by the test
+      # suite above. This does not fail the build on its own; it is purely
+      # informational, printed into the same log, so a developer reviewing
+      # a pull request can see at a glance whether a new function was
+      # actually covered by a new test or not.
+      - name: Report test coverage
+        run: python3 -m pytest tests/ --cov=var_engine --cov=exposure_engine --cov=dashboard_engine --cov-report=term-missing
