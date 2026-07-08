@@ -330,8 +330,24 @@ fx-cash-risk-engine/
 │                           hedge recommendation engine (V3.8)
 ├── dashboard_engine.py     Data transformation — engine output → chart-ready JSON
 ├── engine_runner.py        Standalone CLI runner — 8-section verification covering
-│                           all engine outputs before any browser involvement
+│                           all engine outputs before any browser involvement, using
+│                           real, live market data (see Testing and Continuous
+│                           Integration below for how this differs from tests/)
+├── tests/                  Automated pytest suite, run on fixed made up market data
+│   ├── conftest.py         Shared fixtures — synthetic market data, a frozen "today"
+│   ├── test_var_engine.py       Pure math unit tests (var_engine.py)
+│   ├── test_exposure_engine.py  Full pipeline tests, all three confidence levels
+│   └── test_dashboard_engine.py Tests for the 'distribution' output key
+├── .github/
+│   └── workflows/
+│       └── tests.yml       GitHub Actions — runs the tests/ suite automatically
+│                           on every push and pull request (see Testing and
+│                           Continuous Integration below)
 ├── requirements.txt        Python dependencies for deployment
+├── requirements-dev.txt    Extra dependencies needed only to run tests/ (pytest)
+├── pytest.ini              Adds the repo root to Python's import path for pytest,
+│                           so tests/ can import var_engine, exposure_engine, and
+│                           dashboard_engine correctly
 ├── Procfile                Tells Render how to start the app
 ├── .gitignore              Files excluded from Git version control
 ├── templates/
@@ -377,6 +393,7 @@ Strict rules maintained across all files:
 | New pages or API endpoints | `app.py` |
 | New hedge strategy / ranking logic | `exposure_engine.py` (`_identify_hedge_candidates`, `recommend_hedges`) |
 | New engine verification section | `engine_runner.py` (add a new `print_<feature>()` function, wire into `__main__`) |
+| New automated test | `tests/` (add a test function to the relevant `test_*.py` file, or a new fixture to `conftest.py` if more than one test file will need it) |
 
 ### How the unified page works
 
@@ -469,14 +486,21 @@ pip install -r requirements.txt
 python3 engine_runner.py
 ```
 Runs all eight verification sections against a representative test scenario
-and prints ✓/✗ for every sanity check, with a final PASS/FAIL summary.
-No Flask server or browser needed — this is the first abstraction barrier
-check: if a number is wrong here, it will be wrong in the browser too.
+and prints check marks or cross marks for every sanity check, with a final
+pass or fail summary. No Flask server or browser needed, this is the first
+abstraction barrier check: if a number is wrong here, it will be wrong in
+the browser too.
 
-Sections covered: [S1] Spot Book Risk · [S1b] Cash Sensitivity source data ·
-[S2] Bucketed Risk · [S3] Gross Attribution · [S3b] Gross Cash Attribution ·
-[S4] Consolidated VaR · [S5] Cumulative Period VaRs + Component CFaR ·
-[S6] Hedge Recommendations
+Sections covered: [S1] Spot Book Risk, [S1b] Cash Sensitivity source data,
+[S2] Bucketed Risk, [S3] Gross Attribution, [S3b] Gross Cash Attribution,
+[S4] Consolidated VaR, [S5] Cumulative Period VaRs plus Component CFaR,
+[S6] Hedge Recommendations.
+
+This is a tool a developer runs by hand against real, live market data,
+and is a different thing from the automated pytest suite in the tests
+folder, which runs on fixed, made up data and is meant to run
+automatically on every push. See the Testing and Continuous Integration
+section below for the full picture of how the two fit together.
 
 **4. Start the web server:**
 ```bash
@@ -487,6 +511,128 @@ python3 app.py
 ```
 http://127.0.0.1:8080
 ```
+
+---
+
+## Testing and Continuous Integration
+
+This project has two separate, complementary layers of automated checking,
+each answering a different question, and each deliberately kept separate
+from the other.
+
+### engine_runner.py: does today's real market data produce a sensible answer
+
+Covered above in Running Locally. A developer runs this by hand, it fetches
+real, live data from Yahoo Finance, and it prints a human readable pass or
+fail summary across all eight of its verification sections. Because it
+depends on live, changing market data, it is not suitable for an automated
+pipeline that needs to give the exact same answer every single time it
+runs.
+
+### tests folder: does the code itself still behave correctly
+
+A pytest based automated test suite living in the tests folder, added
+specifically to give a permanent, repeatable answer to a question that came
+up during development of the loss distribution chart feature: every manual
+check up to that point had only ever been run at the default 95 percent
+confidence level, so nothing had actually confirmed the engine behaves
+correctly at 90 percent or 99 percent too.
+
+Every test in this folder uses entirely fixed, made up market data (see
+tests/conftest.py for the full explanation of why), so the whole suite runs
+in a few seconds with no network access needed at all, and always produces
+the exact same result no matter when or where it runs. This is what makes
+it suitable for an automated pipeline, unlike engine_runner.py above.
+
+**What is covered today:**
+- var_engine.py: every core VaR formula, checked against hand worked
+  expected values, including the exact mathematical identity the loss
+  distribution chart depends on (the chart's cutoff line must always sit at
+  precisely mean minus Z times standard deviation, which is algebraically
+  identical to the VaR figure itself).
+- exposure_engine.py: the full calculate_fx_var pipeline, bucket
+  assignment, consolidated VaR, the covariance adjusted Cash Book Risk
+  total, and hedge recommendations.
+- dashboard_engine.py: the distribution output key that powers the loss
+  distribution chart, including what happens when expected fields are
+  missing.
+- Every relevant test above is run once per confidence level this
+  application offers (90, 95, and 99 percent), confirming the mean and
+  standard deviation behind both loss distribution charts never change
+  with confidence level while the VaR figure itself scales up correctly.
+  the specific edge cases found and manually verified during the loss
+  distribution chart feature's own development are now permanent,
+  automated tests: a floored VaR from strong favourable drift, an empty
+  portfolio, a single position portfolio, and one currency's market data
+  fetch failing while others succeed.
+
+**What is not yet covered:** the frontend JavaScript (calculator.html,
+dashboard.js), app.py's Flask routes themselves, and engine_runner.py's own
+correctness (which is instead verified the traditional way, by reading its
+output). These are reasonable next additions but were kept out of this
+first pass deliberately, to keep the initial scope focused and reviewable.
+
+**Running the test suite locally:**
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+python3 -m pytest tests/ -v
+```
+
+The -v flag prints one line per individual test rather than only a
+summary. Running it as `python3 -m pytest` rather than the bare `pytest`
+command is deliberate: a stray, separately installed `pytest` executable
+elsewhere on your machine's PATH can silently run instead of your virtual
+environment's own copy, even while that environment is active, which was
+an actual problem encountered while first testing this suite (its symptom
+was pytest reporting the wrong, much older Python version at the top of
+its own output). Invoking it through `python3 -m pytest` guarantees
+whichever `python3` is currently active runs it. Add `--cov=var_engine
+--cov=exposure_engine --cov=dashboard_engine --cov-report=term-missing` to
+also see exactly which lines in each file
+were and were not exercised by any test.
+
+### GitHub Actions: running the test suite automatically
+
+A workflow file at .github/workflows/tests.yml tells GitHub to
+automatically run the entire test suite above on its own servers, with no
+setup needed beyond that file being present in the repository. It runs on
+two triggers: every push to any branch, and every pull request targeting
+main. The result appears directly on the relevant commit and pull request
+page in GitHub as a green check or a red cross, without anyone needing to
+run pytest by hand first.
+
+This is what is generally meant by the term Continuous Integration, or CI:
+an automatic check that runs the moment code changes, rather than relying
+on a person remembering to test it themselves. This project's deployment
+side already has a simple form of Continuous Deployment, since a push to
+main triggers an automatic Render redeploy (see Deployment below). Before
+this workflow file existed, that deployment had no automated test gate in
+front of it at all, meaning a broken commit could have gone straight to the
+live site with nothing to stop it.
+
+### Making the check actually block a bad merge
+
+The workflow above shows a pass or fail result on every pull request, but
+by itself does not stop anyone from clicking the merge button even if the
+check failed. Turning that check into an actual requirement is a separate,
+one time setting inside this repository's own GitHub settings, not
+something a workflow file can configure by itself:
+
+1. On GitHub, open this repository, then Settings, then Branches.
+2. Under Branch protection rules, click Add rule (or Add branch protection
+   rule, depending on GitHub's current wording).
+3. In Branch name pattern, type `main`.
+4. Tick Require status checks to pass before merging.
+5. In the search box that appears, find and select the check this
+   workflow produces (it will be named after the job, `pytest`, once the
+   workflow has run at least once on this repository, so this step may
+   need the workflow to run once first before the check appears in this
+   list).
+6. Save the rule.
+
+Once this is set up, GitHub will grey out the merge button on any pull
+request into main until the automated test suite has actually passed on
+that pull request's latest commit, closing the gap described above.
 
 ---
 
@@ -830,6 +976,7 @@ developer has to read carefully to tell apart.
 | Spot slider is a smooth but imprecise approximation when the shifted currency correlates with others — even its own component is only first-order correct (~0.8% gap measured at a 5% shift), and other currencies are left frozen instead of reflecting the real cross-covariance effect | ⚠️ By design (PoC) | Add /simulate endpoint or pass correlation matrix to frontend |
 | Gross standalone uses bucket-midpoint T for forwards (slight overstatement) | ⚠️ Known, disclosed | Recompute at actual T for clean apples-to-apples |
 | Cash Book Risk's Low/Medium/Risk badge thresholds are fixed against VaR-as-%-of-exposure and don't account for which confidence level produced that VaR — the same portfolio can show "Medium Risk" at 90% confidence and "High Risk" at 99%, purely from the Confidence dropdown choice rather than a real change in underlying exposure | ⚠️ Open, noted during V3.9 confidence-level testing | Scale the badge thresholds by the same Z-score (`norm.ppf(confidence)`) the VaR formula itself uses, so the badge reflects genuine risk rather than the confidence level chosen |
+| The automated test suite under `tests/` covers `var_engine.py`, `exposure_engine.py`, and `dashboard_engine.py` only. The frontend (`calculator.html`, `dashboard.js`), `app.py`'s own Flask routes, and `engine_runner.py` itself are not yet covered by any automated check | ⚠️ Open, scoped deliberately for the first pass | Add frontend tests (for example using Playwright, already used for manual mobile responsiveness checks) and route level tests for `app.py` using Flask's own test client |
 
 ---
 
@@ -878,6 +1025,7 @@ question of where a new row goes.
 | `engine_runner.py` expanded from 3 sections to 8 — now covers every engine output at the terminal level | New sections: [S1b] Cash Sensitivity source data verification (applies the same scenario arithmetic in Python to confirm what the browser will show), [S3b] Gross Cash Attribution (confirms fixed T=10 independent of `cash_horizon`), [S4] Consolidated VaR (full position breakdown), [S5] Cumulative Period VaRs + Component CFaR (verifies Euler identity Σ component_var = period_var for every period, vol_part/drift_part decomposition, and the critical cross-check that 'all' period = consolidated_var), [S6] Hedge Recommendations (all mathematical invariants A–G including cross-check of baseline_var against consolidated_var). Each section returns a boolean; a final pass/fail summary table prints at the bottom. S1 sanity check A updated from absolute threshold (< 1 SGD) to 0.01% relative tolerance to handle cross-rate rounding (MYR/SGD via USD cross-multiplication leaves a ~2 SGD difference on 5mn MYR balance — not an engine error, just stored spot_rate precision). |
 | Loss Distribution Chart added to Cash Book Risk and Consolidated Portfolio VaR (V3.9) — normal-distribution bell curve with a shaded loss tail beyond the VaR cutoff and a dashed cutoff line, rendered by a new shared `renderVarDistributionChart()` in `calculator.html` | Mentor feedback: a raw VaR number doesn't convey what "95% confidence" actually means to a reader unfamiliar with the methodology — a visual showing the shaded "5% chance of a worse loss" region makes the concept immediately intuitive. Backend change: `var_engine.py`'s `calculate_portfolio_var_cov()` and `calculate_portfolio_var_cov_mixed_t()` now return a 4-tuple `(var_floored, var_raw, portfolio_vol_T, portfolio_drift_T)` instead of 2 — the two new values were always computed internally on the way to the VaR figure and are now exposed instead of discarded, so no covariance math is duplicated anywhere else in the stack. Every existing call site in `exposure_engine.py` was updated to match the new signature (two call sites needed the new values — `_add_covariance_to_spot_risk()` and `calculate_consolidated_portfolio_var()` — and two didn't, discarding them with `_`). `dashboard_engine.py` adds a new `distribution` output key packaging `{available, mean, std_dev, var, confidence, horizon_days}` per card — pure transformation, no new math, consistent with that module's existing charter. Scoped to these two cards only in this pass; Bucketed Risk Detail (per-bucket/currency) and an overlaid before/after hedge comparison were both considered and deliberately deferred as natural follow-ons once this pattern was proven. Verified with real functional tests at every layer (not just read-through): the covariance functions' mean/std exactly reproduce the VaR cutoff to floating-point precision; `_add_covariance_to_spot_risk`'s three branches (single position, missing-returns-data fallback, real covariance) are internally consistent; a full `calculate_fx_var` → `prepare_dashboard_data` run with a synthetic mixed cash+forward portfolio populates both distribution blocks correctly; and the extracted JS rendering function was run under Node with lightweight Chart.js/DOM stubs across 7 scenarios. Branch-worthy (`var_engine.py`, `exposure_engine.py`, `dashboard_engine.py`, `calculator.html` all touched) — `dashboard.js` untouched, since both cards' STATIC content (which now includes their loss-distribution chart) is owned by `calculator.html`, not the Risk Dashboard module. |
 | "Expected: {value}" label added to both Loss Distribution charts, centred under the curve's own peak; chart caption updated to restate the same figure in words | During review, the curve's peak not sitting under the P&L = 0 breakeven line was flagged as looking like a possible bug. Investigation (pixel-measuring two screenshots against the actual mean/std values behind them) confirmed the peak was rendering exactly at the mathematically correct position in both cases — dead centre of the `mean ± 4σ` plotted range — and the apparent "off-centre" look was simply the 0 gridline sitting away from centre, which is the expected result whenever a portfolio's historical currency drift isn't exactly zero (the normal case for real market data). Rather than leave this as something a reader has to ask about, the peak's value is now stated directly in-chart via a small "Expected: {value}" label positioned at a fixed 35%-of-height row (so it clears both the top VaR-cutoff label and the bottom axis ticks regardless of curve width/height), and restated in words in the caption sentence below the chart. Frontend-only (`calculator.html`) — no engine or Python changes, since `mean` was already being sent to the frontend as part of V3.9 above. Re-verified across the same 7 Node-runtime scenarios used for the base chart, confirming the label text and position are correct at every mean/std/confidence combination tested, including a `mean = 0` exact case and a floored-VaR edge case. |
+| Automated pytest test suite added under `tests/`, plus a GitHub Actions workflow at `.github/workflows/tests.yml` that runs it on every push and pull request | Prompted directly by a gap found during the loss distribution chart's own development: every manual check up to that point had only ever used the default 95 percent confidence level, so nothing had actually confirmed the engine behaves correctly at 90 percent or 99 percent too. New `tests/conftest.py` provides fixed, made up market data and a frozen calendar date, so the whole suite runs in a few seconds with no network access needed and always produces the same result. Covers `var_engine.py`'s core formulas including the exact cutoff identity the loss distribution chart depends on, `exposure_engine.py`'s full pipeline parametrized across all three confidence levels plus the specific edge cases found earlier in development (floored VaR, an empty portfolio, a single position portfolio, one currency's fetch failing), and `dashboard_engine.py`'s distribution output key. Writing this test suite directly caught and fixed one real production bug in `calculate_consolidated_portfolio_var`, where the empty portfolio early return branch had been left without the `portfolio_vol_T`/`portfolio_drift_T` keys the non empty branch always includes, an inconsistency introduced during the original V3.9 change and never previously noticed since it only manifests for a portfolio with zero positions. `requirements-dev.txt` added to list test only dependencies separately from `requirements.txt`, which Render still only installs the latter of. `engine_runner.py` deliberately left out of this automated pipeline, since it depends on live market data and is meant for a human to read by hand; see the new README section "Testing and Continuous Integration" for the full division of responsibility between the two. |
 
 ---
 
