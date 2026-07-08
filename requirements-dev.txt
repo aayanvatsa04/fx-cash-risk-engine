@@ -1,0 +1,19 @@
+# requirements-dev.txt
+#
+# Lists the extra Python packages needed to run this project's automated
+# test suite (the tests folder), on top of everything already listed in
+# requirements.txt.
+#
+# This file is kept separate from requirements.txt on purpose. Render only
+# ever installs requirements.txt when deploying the live application, so
+# keeping test only tools out of that file means the production deployment
+# never installs anything it does not actually need to run. A developer (or
+# the GitHub Actions workflow in .github/workflows/tests.yml) installs both
+# files together before running the test suite:
+#
+#   pip install -r requirements.txt -r requirements-dev.txt
+#   pytest
+
+pytest        # the test framework itself, runs every file under tests/
+pytest-cov    # optional coverage reporting, shows which lines of the
+              # engine files are and are not exercised by the test suite
