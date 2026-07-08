@@ -1723,14 +1723,20 @@ def calculate_consolidated_portfolio_var(
             'n_positions':        int,     # total individual positions in matrix
             'position_breakdown': list,    # one entry per individual position
 
-            # V3.9 additions — mean/std of the portfolio's P&L distribution,
-            # exposed so the frontend can render an exact loss-distribution
-            # chart (bell curve + shaded tail) without recomputing anything:
-            'portfolio_vol_T':    float,   # √(sᵀ Σ s) — P&L std dev, base ccy
-            'portfolio_drift_T':  float,   # sᵀ μ_T    — P&L mean,   base ccy
-            # Together: P&L ~ N(portfolio_drift_T, portfolio_vol_T²), and the
-            # VaR cutoff on that distribution sits at exactly
-            # (portfolio_drift_T − z_score × portfolio_vol_T) = −total_var_raw.
+            # V3.9 additions: mean and standard deviation of the portfolio's
+            # P&L distribution, exposed so the frontend can render an exact
+            # loss distribution chart (bell curve plus shaded tail) without
+            # recomputing anything. These two keys are ALWAYS present in the
+            # returned dict, including when the portfolio is empty (both are
+            # simply 0.0 in that case), so a caller never needs a separate
+            # code path just to check whether they exist.
+            'portfolio_vol_T':    float,   # sqrt(s transpose Sigma s), P&L std dev, base currency
+            'portfolio_drift_T':  float,   # s transpose mu_T, P&L mean, base currency
+            # Together: P&L is normally distributed with mean portfolio_drift_T
+            # and standard deviation portfolio_vol_T, and the VaR cutoff on
+            # that distribution sits at exactly
+            # (portfolio_drift_T minus z_score times portfolio_vol_T), which
+            # is algebraically identical to negative total_var_raw.
         }
 
         position_breakdown entries (sorted by |signed_exposure_base| descending):
@@ -1767,6 +1773,16 @@ def calculate_consolidated_portfolio_var(
             'methodology':        'exact_individual_position_min_t',
             'n_positions':        0,
             'position_breakdown': [],
+            # V3.9: these two keys must always be present, with the same
+            # meaning, whether the portfolio is empty or not, so that any
+            # caller (including dashboard_engine.py's distribution key and
+            # the automated test suite in tests/test_exposure_engine.py)
+            # can read them unconditionally without needing a separate
+            # code path for the empty case. An empty portfolio has no P&L
+            # distribution at all, so both values are correctly zero here,
+            # matching a degenerate normal distribution with zero spread.
+            'portfolio_vol_T':    0.0,
+            'portfolio_drift_T':  0.0,
         }
 
     n = len(all_positions)
