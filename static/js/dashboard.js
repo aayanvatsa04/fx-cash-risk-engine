@@ -189,6 +189,27 @@
  * instead of jumping. See updateCfarBarsInPlace()'s docstring for the
  * full before/after explanation and the "fixed denominator" rationale.
  *
+ * === V3.9.x CHANGE: PER-SLIDER RESET BUTTONS ===
+ *
+ * Each of the four sliders (Risk Dashboard's spot/vol pair, and the
+ * Consolidated VaR card's independent Portfolio Scenario spot/vol pair)
+ * now has its own small "Reset" button next to its value readout, added
+ * because manually dragging a slider back to exactly 0% was fiddly.
+ *
+ * Deliberately implemented as a single shared resetSlider(sliderId)
+ * function that sets the slider's value to 0 and dispatches a real
+ * 'input' event, rather than four separate reset implementations. This
+ * means every reset click runs through the EXACT SAME handler
+ * (handleSpotSlider / handleVolSlider / handlePortfolioSpotSlider /
+ * handlePortfolioVolSlider) that a manual drag already triggers, so the
+ * chart, Component CFaR bars, Chart Detail Panel, Period VaR strip, and
+ * the Consolidated VaR card's Stressed Portfolio VaR figure all update
+ * exactly as they would from dragging, with no separate code path that
+ * could ever fall out of sync. Each button also disables itself while its
+ * slider is already at 0% (see _setResetButtonState(), called from
+ * updateSliderDisplays() and updatePortfolioSliderDisplays()), so it never
+ * invites a click that would do nothing.
+ *
  * === WHAT THIS FILE DOES NOT DO ===
  *
  * - No form handling (that's in calculator.html's inline script)
@@ -1465,10 +1486,55 @@ function _formatSliderPercent(delta) {
     return delta >= 0 ? `+${pct}%` : `${pct}%`;
 }
 
-/** Refreshes the % labels displayed next to the Risk Dashboard's two sliders. */
+/**
+ * Enables or disables a single slider's reset button based on whether that
+ * slider is currently at rest (delta === 0). Disabled when already at 0,
+ * since clicking reset in that state would do nothing — this just keeps
+ * the button visually honest about whether it currently does anything.
+ *
+ * @param {string} btnId - DOM id of the <button> to toggle
+ * @param {number} delta - the slider's current delta (0 = at rest)
+ */
+function _setResetButtonState(btnId, delta) {
+    const btn = document.getElementById(btnId);
+    if (btn) btn.disabled = (delta === 0);
+}
+
+/**
+ * Resets a single simulation slider back to its rest position (0%), then
+ * dispatches a real 'input' event on it so the existing slider handler
+ * (handleSpotSlider / handleVolSlider / handlePortfolioSpotSlider /
+ * handlePortfolioVolSlider — whichever is wired to this slider's 'input'
+ * event) runs exactly as it would from a manual drag back to centre.
+ *
+ * This is deliberately the ONLY thing this function does. It does not
+ * duplicate any of the update logic (state variable, % label, chart,
+ * Component CFaR bars, Chart Detail Panel, Period VaR strip, or the
+ * Consolidated VaR card's Stressed Portfolio VaR figure) itself. Every one
+ * of those already happens inside the handler that 'input' triggers, so
+ * routing the reset button through the same event keeps this button
+ * permanently in lockstep with manual dragging — there is no second code
+ * path that could ever drift out of sync with what the user sees from
+ * dragging the slider themselves.
+ *
+ * @param {string} sliderId - DOM id of the slider to reset: one of
+ *   'spotSlider', 'volSlider', 'portfolioSpotSlider', 'portfolioVolSlider'
+ */
+function resetSlider(sliderId) {
+    const slider = document.getElementById(sliderId);
+    if (!slider) return;
+    if (Number(slider.value) === 0) return; // already at rest — nothing to do
+    slider.value = 0;
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+/** Refreshes the % labels displayed next to the Risk Dashboard's two sliders,
+ *  and enables/disables each slider's reset button to match. */
 function updateSliderDisplays() {
     document.getElementById('dashSpotValue').textContent = _formatSliderPercent(deltaSpot);
     document.getElementById('dashVolValue').textContent  = _formatSliderPercent(deltaVol);
+    _setResetButtonState('dashSpotReset', deltaSpot);
+    _setResetButtonState('dashVolReset',  deltaVol);
 }
 
 
@@ -1545,6 +1611,8 @@ function renderPortfolioCurrencyDropdown(periods) {
 function updatePortfolioSliderDisplays() {
     document.getElementById('portfolioSpotValue').textContent = _formatSliderPercent(portfolioDeltaSpot);
     document.getElementById('portfolioVolValue').textContent  = _formatSliderPercent(portfolioDeltaVol);
+    _setResetButtonState('portfolioSpotReset', portfolioDeltaSpot);
+    _setResetButtonState('portfolioVolReset',  portfolioDeltaVol);
 }
 
 /**

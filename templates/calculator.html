@@ -1486,7 +1486,7 @@
     <div class="sim-panel" style="margin-top:16px">
       <h3>
         Portfolio Scenario
-        <span class="dash-tooltip-icon tip-inline" data-tip="Stresses the Consolidated Portfolio VaR figure above using the same method as the Risk Dashboard's Period VaR strip further down this page: each currency's Component CFaR is scaled independently from THIS card's own sliders and summed. At 0% on both sliders this exactly equals the Consolidated Portfolio VaR shown above (same min(Tᵢ,Tⱼ) covariance result, same input data — no new computation, just a second independent slider pair reusing it). While sliding, cross-currency correlations are not recomputed, so the result is a conservative approximation — re-run Calculate for an exact figure at a new assumption. This slider pair is fully independent from the Risk Dashboard's sliders below; moving one never affects the other.">ⓘ</span>
+        <span class="dash-tooltip-icon tip-inline" data-tip="Stresses the Consolidated Portfolio VaR figure above using the same method as the Risk Dashboard's Period VaR strip further down this page: each currency's Component CFaR is scaled independently from THIS card's own sliders and summed. At 0% on both sliders this exactly equals the Consolidated Portfolio VaR shown above (same min(Tᵢ,Tⱼ) covariance result, same input data — no new computation, just a second independent slider pair reusing it). The volatility slider is exact (V3.6): summing across currencies reproduces exactly what a full server-side recalculation at that volatility level would give. The spot slider remains an approximation, since it shifts only the selected currency's exposure and leaves every other currency's correlation with it unchanged — re-run Calculate for an exact figure at a new spot-rate assumption. This slider pair is fully independent from the Risk Dashboard's sliders below; moving one never affects the other.">ⓘ</span>
       </h3>
       <div class="sim-grid">
 
@@ -1509,6 +1509,8 @@
           <div style="text-align:center;margin-top:8px">
             <span class="slider-value" id="portfolioSpotValue">+0.0%</span>
             <span style="color:var(--muted);font-family:var(--mono);font-size:10px;margin-left:6px">spot shift</span>
+            <button type="button" class="slider-reset-btn" id="portfolioSpotReset" disabled
+                    onclick="resetSlider('portfolioSpotSlider')" title="Reset spot slider to 0%">↺ Reset</button>
           </div>
         </div>
 
@@ -1527,6 +1529,8 @@
           <div style="text-align:center;margin-top:8px">
             <span class="slider-value" id="portfolioVolValue">+0.0%</span>
             <span style="color:var(--muted);font-family:var(--mono);font-size:10px;margin-left:6px">vol shift (all CCY)</span>
+            <button type="button" class="slider-reset-btn" id="portfolioVolReset" disabled
+                    onclick="resetSlider('portfolioVolSlider')" title="Reset volatility slider to 0%">↺ Reset</button>
           </div>
         </div>
 
@@ -1836,6 +1840,8 @@
           <div style="text-align:center;margin-top:8px">
             <span class="slider-value" id="dashSpotValue">+0.0%</span>
             <span style="color:var(--muted);font-family:var(--mono);font-size:10px;margin-left:6px">spot shift</span>
+            <button type="button" class="slider-reset-btn" id="dashSpotReset" disabled
+                    onclick="resetSlider('spotSlider')" title="Reset spot slider to 0%">↺ Reset</button>
           </div>
         </div>
 
@@ -1854,6 +1860,8 @@
           <div style="text-align:center;margin-top:8px">
             <span class="slider-value" id="dashVolValue">+0.0%</span>
             <span style="color:var(--muted);font-family:var(--mono);font-size:10px;margin-left:6px">vol shift (all CCY)</span>
+            <button type="button" class="slider-reset-btn" id="dashVolReset" disabled
+                    onclick="resetSlider('volSlider')" title="Reset volatility slider to 0%">↺ Reset</button>
           </div>
         </div>
 
@@ -1931,7 +1939,7 @@
        other section-title -> content pair on this page already follows. -->
   <div class="section-title" style="margin-top:40px">Model Notes &amp; Limitations</div>
   <div class="assumptions">
-    <strong>Model — Parametric (Delta-Normal) VaR with Drift &nbsp;·&nbsp; V3 &nbsp;·&nbsp; Built by Aayan Vatsa, Finmo (June 2026)</strong><br><br>
+    <strong>Model — Parametric (Delta-Normal) VaR with Drift &nbsp;·&nbsp; V3.9 &nbsp;·&nbsp; Built by Aayan Vatsa, Finmo (June–July 2026)</strong><br><br>
 
     <strong>VaR Formula:</strong>
     VaR = E × (Z_α × σ_T − μ_T) for long positions (cash holdings, receivables) —
@@ -1957,7 +1965,14 @@
     Consolidated Portfolio VaR — exact cross-horizon formula: Σ[i,j] = ρ[i,j] × σᵢ_daily × σⱼ_daily × min(Tᵢ, Tⱼ),
     where min(Tᵢ, Tⱼ) is derived from the random walk assumption (only overlapping days survive
     when expanding the covariance of two cumulative return series). Same-currency pairs use ρ=1;
-    natural hedging falls out automatically through signed exposures — no explicit netting step.<br><br>
+    natural hedging falls out automatically through signed exposures — no explicit netting step.
+    Cash Spot Rate Sensitivity — simple ±20/10/5% spot scenario table shown above Cash Book Risk;
+    direct spot-rate arithmetic only, no covariance or confidence level involved.
+    Hedge Recommendations — proposes offsetting forward contracts ranked by Component CFaR, shown as
+    a greedy sequence and a filtered (all-beneficial) sequence side by side; not the globally optimal
+    combination (see Known Limitations below).
+    Loss Distribution Chart — visualises the same normal distribution the VaR formula already assumes,
+    shown on both the Cash Book Risk and Consolidated Portfolio VaR cards.<br><br>
 
     <strong>Component CFaR (dashboard bars):</strong>
     Each bar shows a currency's marginal contribution to total period risk via the Euler
@@ -2019,9 +2034,24 @@
           <td style="padding:8px 0 8px 0;vertical-align:top;color:var(--muted)">Exposure-weighted average actual T per bucket instead of fixed midpoint.</td>
         </tr>
         <tr style="border-top:1px solid var(--border)">
-          <td style="padding:8px 12px 8px 0;vertical-align:top;color:var(--warn)">Slider approximation</td>
-          <td style="padding:8px 12px 8px 0;vertical-align:top">Vol and spot sliders scale Component CFaRs without rerunning the covariance matrix. Period VaR during sliding is a conservative approximation; Portfolio VaR card is always exact.</td>
-          <td style="padding:8px 0 8px 0;vertical-align:top;color:var(--muted)">Lightweight /simulate endpoint that reruns covariance server-side on slider change.</td>
+          <td style="padding:8px 12px 8px 0;vertical-align:top;color:var(--warn)">Spot slider approximation</td>
+          <td style="padding:8px 12px 8px 0;vertical-align:top">The volatility slider is exact (V3.6) on both slider pairs — it reproduces exactly what a full server-side recalculation at that volatility level would give. The spot slider remains an approximation: it shifts only the selected currency's exposure and CFaR, leaving every other currency's figures frozen rather than reflecting the small cross-covariance ripple a real spot move would cause. Neither slider ever updates the Portfolio VaR stat card — re-run Calculate for exact figures at a new assumption.</td>
+          <td style="padding:8px 0 8px 0;vertical-align:top;color:var(--muted)">Extend the spot slider to ripple through the correlation matrix to other currencies, or add a lightweight /simulate endpoint that reruns the full covariance server-side on spot slider change.</td>
+        </tr>
+        <tr style="border-top:1px solid var(--border)">
+          <td style="padding:8px 12px 8px 0;vertical-align:top;color:var(--warn)">Hedge pricing simplifications</td>
+          <td style="padding:8px 12px 8px 0;vertical-align:top">Hedge Recommendations price every proposed forward at today's spot rate rather than a true forward rate (which would include an interest rate differential), and assume settlement at each bucket's representative midpoint rather than the exposure's exact date.</td>
+          <td style="padding:8px 0 8px 0;vertical-align:top;color:var(--muted)">Price forwards via covered interest rate parity (F = S × (1 + r_base × T) / (1 + r_foreign × T)); use each exposure's exact settlement date.</td>
+        </tr>
+        <tr style="border-top:1px solid var(--border)">
+          <td style="padding:8px 12px 8px 0;vertical-align:top;color:var(--warn)">Greedy hedge ranking not globally optimal</td>
+          <td style="padding:8px 12px 8px 0;vertical-align:top">Hedges are ranked once by baseline Component CFaR and applied in that order. Because the covariance structure shifts as hedges are added, this greedy sequence can include a counterproductive hedge (flagged in the UI) and is not guaranteed to be the best possible combination.</td>
+          <td style="padding:8px 0 8px 0;vertical-align:top;color:var(--muted)">Evaluate all 2^N candidate subsets to guarantee the globally optimal hedge combination for small N.</td>
+        </tr>
+        <tr style="border-top:1px solid var(--border)">
+          <td style="padding:8px 12px 8px 0;vertical-align:top;color:var(--warn)">Risk badge not scaled by confidence</td>
+          <td style="padding:8px 12px 8px 0;vertical-align:top">The Cash Book Risk Low/Medium/High badge thresholds scale with time horizon (√T) but not with the selected confidence level, so the same portfolio can show a different badge purely from the Confidence dropdown choice.</td>
+          <td style="padding:8px 0 8px 0;vertical-align:top;color:var(--muted)">Scale the badge thresholds by the same Z-score the VaR formula itself uses.</td>
         </tr>
         <tr style="border-top:1px solid var(--border)">
           <td style="padding:8px 12px 8px 0;vertical-align:top;color:var(--warn)">Static correlations</td>
